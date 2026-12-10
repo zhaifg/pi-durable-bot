@@ -2,6 +2,31 @@
 
 What changed in each version of pi-durable-bot (Pots). To upgrade, run `npm install -g pi-durable-bot@latest`, then `pots service restart`.
 
+## 0.9.3 (2026-12-10)
+
+Give your bot its own email address so people can write to it or copy it in. When a model hits its usage limit or stops answering, Pots stops the run instead of retrying without end. The bot goes on by itself when the model answers again. This release also sends a shorter prompt to the model.
+
+### Added
+- **Email channel.** Give the bot its own address with AgentMail (free, including one custom domain) or a mailbox with IMAP and SMTP. People can write to it, forward mail to it or copy it. The bot can reply to everyone in a conversation, start a new email and send attachments. It reads the inbox without marking anything read, catches up after a restart, and needs no public address. Set `wakeFrom` to say whose email may wake it; email must pass a sender-domain signature check to match a sender on that list. See [Channels](https://github.com/Crokily/pi-durable-bot/blob/v0.9.3/docs/channels.md) and the [email-channel skill](https://github.com/Crokily/pi-durable-bot/blob/v0.9.3/skills/email-channel/SKILL.md) for setup and limits (#165).
+
+### Changed
+- **A model outage no longer retries a full request without end.** A usage limit stops the run at once. Other temporary failures stop after 9 tries (about 8.5 minutes), or earlier if 3 requests may have cost money. Pots tells the people waiting why it stopped and how to go on sooner. A child that stops frees its slot. Pots checks the held model with one tiny request for the whole computer at the time the provider named, or every 5 minutes for up to 6 hours when no time was given. When the model answers, the bot goes on where it stopped. `pots status` shows held models. If you customize the `outage` lines in `bot.json`, `stopped` and `unchecked` are new, `noUsage` now says when the bot goes on, and `gaveUp` and `tooSlow` are no longer used. See [When the model cannot answer](https://github.com/Crokily/pi-durable-bot/blob/v0.9.3/docs/when-the-model-cannot-answer.md) (#161).
+- **The README and setup guide match the one-line install.** They show the new `pots init` and the setup the bot finishes itself, including Slack and Feishu/Lark. The README links to the Pots Discord for help (#162, #163, #164).
+- **pi 1.9.0** (was 1.8.0). What the bot gains:
+  - **A shorter prompt.** pi's code mode no longer repeats the declarations of the bot's own tools in the `codemode` section, and its tool description is shorter.
+  - **`api()` finds tools.** Scripts look up an MCP server's tools with `api("mcp__<server>")`, a tool by name in any spelling, or a search (`api({ query: "…" })`). `searchTools()`, `describeTool()` and `describeNamespace()` still work, and `describeNamespace("<server>")` now finds the server as in pi. A tool name in another case (`tools.Bash`), or a server's tool written as members (`tools.mcp.github.get_me()`), calls that tool. A script waits for the server it reaches this way while the server connects.
+  - **MCP servers are named once.** The `codemode` section lists each server with its summary. The `mcp_servers` section is gone, and the prompt's line on MCP servers names the `codemode` section.
+  - **MCP.** A stdio server that exits by itself no longer leaves its helper processes running (macOS and Linux). The sign-in callback of `pots mcp login` no longer fails on a request it cannot read.
+  - **Prompt changes cost less.** pi-durable sends only the sections and tools that changed, also when a section comes or goes in the middle.
+- **The prompt says each fact once.** The sections no longer repeat what the tools' own descriptions say: how children end, wait, take messages and stop (the `task` tool), where a send goes and how to mention someone (`send`), how the screen tool works (`screen`), and the list of tools. What no tool says stays, such as when to hand work to a child and that bots that share a screen wait for each other. The memory section no longer repeats the folder section's line on memory files. Together with pi 1.9's shorter `codemode` section, on a test bot with one MCP server, each request of the main agent is about 2,400 tokens smaller (18%), and each request of a child about 1,900 (18%).
+- **Google AI Ultra is not offered.** pi 1.9.0 can sign in to a Google AI Ultra plan with pi's own Google client. Google approved that client for pi only, and allows the plan only in the apps it lists, which do not include Pots. `pots init`, `pots login` and the login page leave this login out, Pots' notes on models leave out its models, and no message sends people to `pots login` for it. For Gemini on a Google AI subscription, use `@pots/pi-agy`.
+- **At the upgrade**, the `codemode` section, the `codemode` tool and the bot's own sections change, so each conversation's next request sends them once more. On Claude, which takes such changes later in the conversation, the cached start of the conversation stays. There is no new dependency and no new SQLite schema. pi-durable now writes the live state of a run as version 4, so an earlier Pots refuses to start the bot ("Document … (pi.live) has newer version 4 than 3"). Going back needs a copy of `bot.sqlite` from before the upgrade.
+
+### Fixed
+- **A restart no longer sends the `codemode` section twice.** An MCP server's summary comes when it connects, so after each restart the section first named the server without it, then with it, and each conversation got the whole section two more times. The bot now keeps what each server sent at its last connection in `bot.sqlite`, with known secrets masked, and shows it while the server connects again.
+- **The message log's description names the `pots` command**, not `pb`, its name before.
+- **The memory pass's message names every tool it refuses**: also `grep`, `find` and `codemode`, so it does not spend a turn on them.
+
 ## 0.9.2 (2026-12-09)
 
 Install Pots with one command on macOS, Linux or Windows. `pots init` asks only for your AI and your bot's name, then the bot helps you connect its screen and your chat app. A bot that paused because its model stopped answering now picks up on its own when the model comes back.
