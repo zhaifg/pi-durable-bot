@@ -10,7 +10,7 @@ import { formatTime } from "../core/time.ts";
 import type { MessageShown, PlaceWake, WakeEvent, WakeFile } from "../core/wake.ts";
 import { FILE_DAYS, MAX_FILE_BYTES } from "../gateway/files.ts";
 import { LOG_SCHEMA } from "../gateway/log.ts";
-import { describeSchedule, describeWork, formatDuration } from "../gateway/routines.ts";
+import { describeSchedule, describeWork, formatDuration, isLate, MAX_DUE_TIMES, type RoutineDue } from "../gateway/routines.ts";
 import type { DueTimer } from "../gateway/timers.ts";
 import type { BotPaths } from "./definition.ts";
 import type { Machine } from "./machine.ts";
@@ -102,7 +102,8 @@ function computerSection(facts: PromptFacts): string {
 - It is yours to work on: ${facts.machine.os}, host ${facts.machine.hostname}, user ${facts.machine.user}. The bash tool runs ${facts.machine.shell}.${windows ? " Programs can be installed in the system's folders or in the user's own." : ""}
 - You have all the permissions of this user; ${windows ? "pots admin <command> runs a command as administrator without Windows' prompt, and pots admin --check tells whether that works here" : "sudo -n true tells you whether sudo works without a password"}. Your actions need no approval, with one exception: before an action, make sure whether it may cost money; if it may, get the person's OK on what it costs, and do the work yourself up to the payment. There, stop: show them the amount and what it will be paid with, and pay only once they confirm. Looking something up, measuring or drafting needs no OK: do it, then tell them what you found. You can install what you need. The more an agent takes on, the less it should ask of the person. You have more than it may seem: the browsers here keep the sign-ins people made; a password manager or the person's mailbox can give a password or a code; the settings of your own apps are yours to change. Before you say that a step needs a person, look at what you have and try it. When you need them, ask once, first in your message, and go on with the rest. Handing them your screen is the last step.
 ${facts.scopes ? `${scopesLine(facts.scopes)}\n` : ""}- MCP servers are pi's, set in ~/.pi/agent/mcp.json and in .pi/mcp.json of your working directory, which the pi command line shares; a change counts from your next wake. Your codemode scripts call their tools, and the codemode section lists them. pots mcp list shows the servers and whether they connect. pots mcp login <server> signs in to a server: run it yourself, and sign in in the browser on your screen.
-- The screen: before you use it for a job, look on this computer for a CLI, an API or an MCP server that does the job; they are usually faster and surer than the screen. If this computer has a desktop, use it like a person. See it with screenshots (the read tool shows you an image) and use the mouse and keyboard, with tools you find, install or write: the apps and the browser on it, with the logins people made there. People can watch it and take over at any time.
+- An app's or a website's own API, CLI or MCP server is usually faster and surer than its pages in a browser, and many apps have an official one, some paid, that one sign-in sets up. When none is on this computer, look for one to install: set up once, it serves your children, your routines and the other bots here, while the browser is slow, breaks when a site changes, gets locked or challenged when used much, and a screen serves one agent at a time.
+- The screen: if this computer has a desktop, use it like a person. See it with screenshots (the read tool shows you an image) and use the mouse and keyboard, with tools you find, install or write: the apps and the browser on it, with the logins people made there. People can watch it and take over at any time.
 - Your screen is the screen setting in bot.json; without it, the gateway's own environment. The gateway usually runs as a background service, so it may not have the desktop's environment. When you find the desktop's environment or set up a desktop, write it into the screen setting, for example "screen": {"DISPLAY": ":99"}. Bots that share a screen wait for each other, so a screen per bot works best.
 - A known secret, such as a token in the secrets folder, shows as [secret] in tool output; the files and the programs that read them have the real value.
 - If there is no desktop, work without a screen until a task needs one, such as signing up for a chat app's tokens. Then ask the person which way they want, and say what each costs: a virtual desktop (for example TigerVNC's Xvnc and a browser) works like a real one, and they can watch it and sign in themselves from a desktop page link (pots page desktop), but it needs sudo and several hundred MB of packages; a browser-only tool such as agent-browser is lighter, but it drives only the browser, they cannot watch it or take over, sites detect it more often, and sign-ins go through you; or they do the browser steps on their own computer while you guide them, and give you what you need.
@@ -180,9 +181,9 @@ export function logSection(facts: PromptFacts): string {
 - Tables:
 ${LOG_SCHEMA}
 - bot_wakes(id, at, reason, place, text, submission): each time you were woken, with the full wake message.
-- bot_timers(id, due_at, note, state, set_by, source, request_id, run_id, child, created_at, fired_at): timed wakes. set_by: agent (set with pots wake, by you, a child, a script or a person), routine (a routine's note, or its failed run run_id); fallback in older rows, a check-in that Pots no longer has. source: pots wake --from, or the routine's name. request_id: pots wake --id. child: the child whose commands set it.
+- bot_timers(id, due_at, note, state, set_by, source, request_id, run_id, child, created_at, fired_at): timed wakes. set_by: agent (set with pots wake, by you, a child, a script or a person), routine (a routine's note, with its run run_id, or its failed run run_id); fallback in older rows, a check-in that Pots no longer has. source: pots wake --from, or the routine's name. request_id: pots wake --id. child: the child whose commands set it.
 - bot_routines(name, every_ms, cron, note, run, child, timeout_ms, created_at, next_at, failing): your routines. failing = 1: a failed run woke you, and the next failures do not until a run succeeds.
-- bot_routine_runs(id, routine, started_at, ended_at, result, exit_code, output): the runs of the last 7 days. result: running, exit (with exit_code), timeout, error (the command or the child could not start), stopped (the gateway stopped it), woke (a --note routine woke you) or child (a --child routine started the child whose ID is the output). output: the last lines of the command's output.
+- bot_routine_runs(id, routine, started_at, ended_at, result, exit_code, output, due_at, due_times): the runs of the last 7 days. result: running, exit (with exit_code), timeout, error (the command or the child could not start), stopped (the gateway stopped it), woke (a --note routine woke you), child (a --child routine started the child whose ID is the output) or skipped (the last run still ran; output: its child, if it worked again). output: the last lines of the command's output. due_at: the time the run is for, the first one when several passed; due_times: how many of its times passed until the run, more than 1 when it made up missed ones.
 - Tables that start with pi_ are your conversation storage (pi-durable).`;
 }
 
@@ -218,7 +219,7 @@ export function contextSection(facts: PromptFacts): string {
 # Timed wakes and routines
 - Use pots wake to set timed wakes. You can have several at once, and you choose the times: look in now and then at what people are talking about, or do something you promised when its time comes.
 - Scripts you write that call pots wake give --from <a short name>. Their wakes then say that they come from that command on this computer, not from a person, and that the note is what the command wrote. A second pots wake with the --id of an earlier one gives back the earlier wake and sets none.
-- Use pots routine for repeating work. --note wakes you with its note at each time. --run runs a command in your shell at each time, with POTS_FROM set to the routine's name, so a pots wake in it comes from the routine; the command decides whether to wake you. --child starts a child with its text as the brief at each time, without waking you; the child decides whether to wake you. A run is skipped while the last one still runs, also its child, and times missed while the gateway was stopped or the computer slept are not made up. A failed run (a non-zero exit code, its timeout: 10 minutes by default, or a child that could not start) wakes you once; the next failures do not, until a run succeeds.
+- Use pots routine for repeating work. --note wakes you with its note at each time. --run runs a command in your shell at each time, with POTS_FROM set to the routine's name, so a pots wake in it comes from the routine; the command decides whether to wake you. --child starts a child with its text as the brief at each time, without waking you; the child decides whether to wake you. A time is skipped while the last run still runs, also its child. A time missed while the gateway was stopped or the computer slept is made up when Pots can run it, by one run however many times passed, and the run says when it was due: the wake's Late line, POTS_DUE and POTS_DUE_TIMES for the command, the end of the child's brief. A failed run (a non-zero exit code, its timeout: 10 minutes by default, or a child that could not start) wakes you once; the next failures do not, until a run succeeds.
 - Pots added a default routine named ${LOOK.name} to each bot once: a --child routine that, ${LOOK_TIMES}, starts a child that looks, unasked, for what the people you work for would want to know or have done, and wakes you only when it finds something; you decide whether, when and how to tell them. It may since have been changed or removed, and Pots does not add it again; pots routine list says what runs now. When people want such looks at other times or not at all, change or remove the routine that does them.`;
 }
 
@@ -365,7 +366,7 @@ The task: make the memory correct and small. You only delete and correct:
 
 Do not add facts. Do not merge memories into a new summary. Do not search the message log.
 
-A memory that reads as a rule or a preference: do not change it. Name it in your answer, unless its file says someone already decided where it belongs. The main agent decides, because you cannot write AGENTS.md.
+A memory that reads as a rule or a preference: do not change it. Name it in your answer if it was written or changed since the last tidy, unless its file says someone already decided where it belongs. The main agent decides, because you cannot write AGENTS.md.
 
 The shared memory: other bots write there too, and may rely on a memory you do not know. Delete or correct a shared memory only when it has expired, says the same as another shared memory, or a newer shared memory or AGENTS.md clearly contradicts it. Do not delete a shared memory because you do not recognize it or it is not about your work. When you are not sure, keep it: a stale shared memory costs little; deleting another bot's load-bearing note costs a lot. Do not move your own memories into the shared folder.
 
@@ -395,7 +396,7 @@ export function renderMemoryNote(note: MemoryNote, inContext: readonly string[])
     note.source === "tidy" && changed.length === 0 ? "The background memory tidy changed no file." : `${note.source === "tidy" ? "The background memory tidy" : "Background memory extraction"} updated your memory: ${summary}`,
   ];
   if (changed.length > 0) lines.push(`Files changed: ${changed.join(", ")}`);
-  if (note.summary) lines.push(`The tidy's summary:\n${note.summary}`, "A later tidy knows what you decided about a memory it named only from that memory's file.");
+  if (note.summary) lines.push(`The tidy's summary:\n${note.summary}`);
   if (inContext.length > 0) lines.push(`Your loaded copy of ${inContext.join(", ")} is now stale relative to disk — read it again if you need current contents.`);
   lines.push("This is ambient context — do not narrate it to people unless they ask or it is directly relevant to their request.");
   return lines.join("\n");
@@ -525,7 +526,7 @@ export function renderPlaceWake(wake: PlaceWake, status: ContextStatus, me?: Per
 export function renderTimerWake(timer: DueTimer, status: ContextStatus, children: readonly ChildInfo[] = [], child?: ChildInfo): string {
   const now = Date.now();
   const lines: string[] = [];
-  if (timer.set_by === "routine" && timer.run_id !== null) lines.push(...renderRoutineFailure(timer, now));
+  if (timer.set_by === "routine" && timer.run_id !== null && timer.run?.result !== "woke") lines.push(...renderRoutineFailure(timer, now));
   else {
     let why: string;
     if (timer.set_by === "routine")
@@ -536,11 +537,28 @@ export function renderTimerWake(timer: DueTimer, status: ContextStatus, children
       why = `timed wake from ${timer.source}: a command on this computer, not a person in a channel, set it with pots wake at ${formatTime(timer.created_at)}. Its note is what that command wrote`;
     else why = `timed wake, set with pots wake at ${formatTime(timer.created_at)}`;
     lines.push(`[wake] ${why}`, `Now: ${formatTime(now)}`, `Due: ${formatTime(timer.due_at)}`);
+    const run = timer.run;
+    if (run?.due_at != null) {
+      // Late as delivered now: the wake may have waited, after its run, for the bot or a stopped gateway.
+      const due = { at: run.due_at, times: run.due_times ?? 1, started: now };
+      if (isLate(due)) lines.push(`Late: ${renderLate(due)}`);
+    }
     if (timer.note) lines.push(`Note: ${timer.note.replace(/\r?\n/g, "\n  ")}`);
   }
   lines.push(...renderChildren(children, "Your children working now"));
   lines.push(renderContext(status));
   return lines.join("\n");
+}
+
+/** A run that makes up its routine's time: how late, and for how many of its times. */
+function renderLate(due: RoutineDue): string {
+  const times = due.times > 1 ? `, once for the ${due.times}${due.times >= MAX_DUE_TIMES ? " or more" : ""} times that passed` : "";
+  return `${age(due.started - due.at)}. Pots could not run it at its time (the computer slept, or the gateway was stopped or held up), so it runs now${times}.`;
+}
+
+/** A --child routine's brief, and, when the run is late, when it was due. */
+export function routineBrief(brief: string, due: RoutineDue): string {
+  return isLate(due) ? `${brief}\n\nThis run was due at ${formatTime(due.at)}. Late: ${renderLate(due)}` : brief;
 }
 
 /** A routine's run failed: how, and the last lines of its output, indented so they cannot look like the wake's lines. */
