@@ -1,39 +1,31 @@
-import { createCipheriv, createDecipheriv } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createPublicKey, diffieHellman, generateKeyPair, type KeyObject, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { connect, type Socket } from "node:net";
 import { readSecrets } from "../core/env-file.ts";
 
-// RFB, the VNC protocol (RFC 6143), as far as Pots speaks it: Pots signs in to a VNC server on this computer itself, so
-// the browser of a desktop page gets a connection that needs no password, and Pots opens short connections of its own
-// to read the desktop's size and screen layout and to set them back. The password stays in this process.
-
-/** Where the VNC server listens: always this computer. */
 export const VNC_HOST = "127.0.0.1";
 
-/** A VNC server on this computer and how to sign in to it, from bot.json's vnc. */
 export interface VncTarget {
   readonly port: number;
-  /** The password's bytes, at most 8, or undefined when bot.json names no password file. */
   readonly password: Buffer | undefined;
-  /** The file the password came from, for messages. */
+  readonly user?: string;
   readonly passwordFile?: string;
+  readonly requireApple?: (clientPort: number) => Promise<void>;
 }
 
-/** The desktop as a VNC server describes it. */
 export interface DesktopLayout {
   readonly width: number;
   readonly height: number;
-  /** The screens of an ExtendedDesktopSize message, 16 bytes each, base64; absent when the server cannot change size. */
   readonly screens?: string;
 }
 
-/** What went wrong with a VNC server, in words for the bot. */
 export class VncError extends Error {}
-/** A VncError that already says which server. */
-class VncProblem extends VncError {}
+class VncErrorNamingServer extends VncError {}
+export class AppleLoginRefused extends VncErrorNamingServer {}
 
 const SECURITY_NONE = 1;
 const SECURITY_VNC = 2;
+const SECURITY_ARD = 30;
 const SECURITY_NAMES: Record<number, string> = {
   1: "None",
   2: "VncAuth",
@@ -49,14 +41,15 @@ const SECURITY_NAMES: Record<number, string> = {
   113: "MSLogonII",
   129: "Unix login",
 };
-/** The pseudo-encoding with which a server tells its screen layout and takes SetDesktopSize. */
 const EXTENDED_DESKTOP_SIZE = -308;
-/** At most this much is read for one piece of a server message; a server that says more is not trusted. */
+const DESKTOP_SIZE = -223;
+const REQUESTED_BY_THIS_CLIENT = 1;
+export const CLIENT_INIT_SHARED = Buffer.from([1]);
+const KEY_HOLD_MS = 40;
+const KEY_GAP_MS = 60;
 const MAX_READ = 64 * 1024 * 1024;
 
-// ---- Passwords ----
-
-/** Single DES in ECB: DES-EDE with both keys the same is DES, and OpenSSL 3 still has DES-EDE by default. */
+/** OpenSSL 3 has DES-EDE in the default provider and DES-ECB only in the legacy one: https://docs.openssl.org/3.0/man7/EVP_CIPHER-DES/ */
 function des(key8: Buffer, data: Buffer, decrypt: boolean): Buffer {
   const key = Buffer.concat([key8, key8]);
   const cipher = decrypt ? createDecipheriv("des-ede-ecb", key, null) : createCipheriv("des-ede-ecb", key, null);
@@ -70,45 +63,133 @@ const reverseBits = (byte: number) => {
   return out;
 };
 
-/** The answer to a VncAuth challenge: the challenge encrypted with the password, whose bytes VNC reverses bit by bit. */
+/** VNC takes each key byte's lowest bit first, the reverse of most DES code: https://github.com/rfbproto/rfbproto/blob/3e750973cfce804d2885e6c44127dc5727f1a211/rfbproto.rst?plain=1#L483-L491 */
 export function vncAuthResponse(password: Buffer, challenge: Buffer): Buffer {
   const key = Buffer.alloc(8);
   password.copy(key, 0, 0, 8);
   return des(Buffer.from([...key].map(reverseBits)), challenge, false);
 }
 
-/** The fixed key that vncpasswd files are encrypted with, {23,82,107,6,35,78,88,7}, in DES's own bit order. */
+/** vncpasswd's fixed key {23,82,107,6,35,78,88,7}, its bits reversed: https://github.com/TigerVNC/tigervnc/blob/v1.16.2/common/rfb/obfuscate.cxx#L39 */
 const PASSWD_FILE_KEY = Buffer.from("e84ad660c4721ae0", "hex");
 
-/**
- * The VNC password in a file: KEY=value lines with VNC_PASSWORD, as pots page secret writes them, or a password file
- * as vncpasswd, x11vnc -storepasswd and TightVNC write it (8 bytes, encrypted with VNC's fixed key). VNC uses the first
- * 8 bytes of a password.
- */
-export function readVncPassword(file: string): Buffer {
+export interface VncSecret {
+  readonly password: Buffer;
+  readonly user?: string;
+}
+
+export function readVncSecret(file: string): VncSecret {
   let data: Buffer;
   try {
     data = readFileSync(file);
   } catch (error) {
     throw new VncError(`cannot read the VNC password file ${file}: ${(error as NodeJS.ErrnoException).code ?? String(error)}`);
   }
-  if (/(^|\n)\s*(export\s+)?VNC_PASSWORD\s*=/.test(data.toString("latin1"))) {
-    const password = readSecrets(file, ["VNC_PASSWORD"]).VNC_PASSWORD!;
-    return Buffer.from(password, "utf8").subarray(0, 8);
+  const text = data.toString("utf8");
+  if (/(^|\n)\s*(export\s+)?VNC_PASSWORD\s*=/.test(text)) {
+    const withUser = /(^|\n)\s*(export\s+)?VNC_USER\s*=/.test(text);
+    let values: Record<string, string>;
+    try {
+      values = readSecrets(file, withUser ? ["VNC_PASSWORD", "VNC_USER"] : ["VNC_PASSWORD"]);
+    } catch (error) {
+      throw new VncError(error instanceof Error ? error.message : String(error));
+    }
+    return { password: Buffer.from(values.VNC_PASSWORD!, "utf8"), ...(withUser ? { user: values.VNC_USER! } : {}) };
   }
   const password = decodeVncPasswordFile(data);
-  if (password) return password;
+  if (password) return { password };
   throw new VncError(`${file} is neither KEY=value lines with VNC_PASSWORD nor a VNC password file as vncpasswd writes it (8 bytes)`);
 }
 
-/** A password as vncpasswd writes it: its first 8 bytes, padded with zeros, encrypted with VNC's fixed key. */
+function padded(bytes: Buffer, length: number): Buffer {
+  if (bytes.length >= length) return bytes.subarray(bytes.length - length);
+  return Buffer.concat([Buffer.alloc(length - bytes.length), bytes]);
+}
+
+// createDiffieHellman checks the group as it makes the object: https://nodejs.org/api/crypto.html#diffiehellmanverifyerror
+
+const DH_KEY_AGREEMENT = Buffer.from("06092a864886f70d010301", "hex");
+
+function der(tag: number, ...parts: Buffer[]): Buffer {
+  const body = Buffer.concat(parts);
+  const length: number[] = [];
+  for (let n = body.length; n > 0; n = Math.floor(n / 256)) length.unshift(n % 256);
+  return Buffer.concat([Buffer.from(body.length < 0x80 ? [tag, body.length] : [tag, 0x80 | length.length, ...length]), body]);
+}
+
+function derInteger(bytes: Buffer): Buffer {
+  let start = 0;
+  while (start < bytes.length - 1 && bytes[start] === 0) start++;
+  const value = bytes.subarray(start);
+  return der(0x02, value[0]! & 0x80 ? Buffer.concat([Buffer.alloc(1), value]) : value);
+}
+
+export function dhPublicKey(prime: Buffer, generator: Buffer, value: Buffer): KeyObject {
+  const group = der(0x30, derInteger(prime), derInteger(generator));
+  const key = der(0x30, der(0x30, DH_KEY_AGREEMENT, group), der(0x03, Buffer.alloc(1), derInteger(value)));
+  return createPublicKey({ key, format: "der", type: "spki" });
+}
+
+function derContent(data: Buffer, at: number): { start: number; end: number } {
+  let length = data[at + 1]!;
+  let start = at + 2;
+  if (length & 0x80) {
+    const count = length & 0x7f;
+    length = 0;
+    for (let index = 0; index < count; index++) length = length * 256 + data[start++]!;
+  }
+  return { start, end: start + length };
+}
+
+export function dhPublicValue(key: KeyObject): Buffer {
+  const spki = key.export({ format: "der", type: "spki" });
+  const algorithm = derContent(spki, derContent(spki, 0).start);
+  const value = derContent(spki, derContent(spki, algorithm.end).start + 1);
+  return spki.subarray(value.start, value.end);
+}
+
+export function dhKeyPair(prime: Buffer, generator: number): Promise<{ publicKey: KeyObject; privateKey: KeyObject }> {
+  return new Promise((resolve, reject) =>
+    generateKeyPair("dh", { prime, generator }, (error, publicKey, privateKey) => (error ? reject(error) : resolve({ publicKey, privateKey }))),
+  );
+}
+
+export function dhSecret(privateKey: KeyObject, publicKey: KeyObject): Promise<Buffer> {
+  return new Promise((resolve, reject) => diffieHellman({ privateKey, publicKey }, (error, secret) => (error ? reject(error) : resolve(secret))));
+}
+
+async function ardAuthResponse(user: string, password: Buffer, generator: Buffer, prime: Buffer, serverKey: Buffer): Promise<Buffer> {
+  const name = Buffer.from(user, "utf8");
+  if (name.length > 63) throw new VncError(`the user name in VNC_USER is ${name.length} bytes; Apple Remote Desktop's sign-in takes at most 63`);
+  if (password.length > 63) throw new VncError(`the password in VNC_PASSWORD is ${password.length} bytes; Apple Remote Desktop's sign-in takes at most 63`);
+  let ours: Buffer;
+  let secret: Buffer;
+  try {
+    const theirs = dhPublicKey(prime, generator, serverKey);
+    const pair = await dhKeyPair(prime, generator.readUInt16BE(0));
+    ours = padded(dhPublicValue(pair.publicKey), prime.length);
+    secret = padded(await dhSecret(pair.privateKey, theirs), prime.length);
+  } catch (error) {
+    throw new VncError(`its Diffie-Hellman group or key for Apple Remote Desktop's sign-in did not work: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const key = createHash("md5").update(secret).digest();
+  const credentials = randomBytes(128);
+  name.copy(credentials, 0);
+  credentials[name.length] = 0;
+  password.copy(credentials, 64);
+  credentials[64 + password.length] = 0;
+  const cipher = createCipheriv("aes-128-ecb", key, null);
+  cipher.setAutoPadding(false);
+  return Buffer.concat([cipher.update(credentials), cipher.final(), ours]);
+}
+
 export function encodeVncPasswordFile(password: Buffer): Buffer {
   const plain = Buffer.alloc(8);
   password.copy(plain, 0, 0, 8);
   return des(PASSWD_FILE_KEY, plain, false);
 }
 
-/** The password in a file as vncpasswd writes it (8 bytes, or 16 with a view-only one); undefined for other data. */
+/** vncpasswd writes 8 bytes, then 8 more for a view-only password: https://github.com/TigerVNC/tigervnc/blob/v1.16.2/unix/vncpasswd/vncpasswd.cxx#L255-L263 */
 export function decodeVncPasswordFile(data: Buffer): Buffer | undefined {
   if (data.length !== 8 && data.length !== 16) return undefined;
   const plain = des(PASSWD_FILE_KEY, data.subarray(0, 8), true);
@@ -116,13 +197,10 @@ export function decodeVncPasswordFile(data: Buffer): Buffer | undefined {
   return end === -1 ? plain : plain.subarray(0, end);
 }
 
-// ---- Reading ----
-
-/** Bytes as they come from a socket or a WebSocket, read in pieces of a given length. */
 export class Reader {
   #chunks: Buffer[] = [];
   #length = 0;
-  #want: { n: number; resolve: (data: Buffer) => void; reject: (error: Error) => void } | undefined;
+  #want: { n: number; skip: boolean; resolve: (data: Buffer) => void; reject: (error: Error) => void } | undefined;
   #error: Error | undefined;
 
   push(chunk: Buffer): void {
@@ -132,18 +210,25 @@ export class Reader {
     this.#serve();
   }
 
-  /** Exactly n bytes, once they came. One read at a time. */
   read(n: number): Promise<Buffer> {
     if (this.#error) return Promise.reject(this.#error);
     if (n > MAX_READ) return Promise.reject(new VncError(`a message of ${n} bytes is too long`));
     if (this.#want) return Promise.reject(new Error("one read at a time"));
     return new Promise((resolve, reject) => {
-      this.#want = { n, resolve, reject };
+      this.#want = { n, skip: false, resolve, reject };
       this.#serve();
     });
   }
 
-  /** Fail the read that waits, and every read after. */
+  skip(n: number): Promise<void> {
+    if (this.#error) return Promise.reject(this.#error);
+    if (this.#want) return Promise.reject(new Error("one read at a time"));
+    return new Promise((resolve, reject) => {
+      this.#want = { n, skip: true, resolve: () => resolve(), reject };
+      this.#serve();
+    });
+  }
+
   fail(error: Error): void {
     this.#error ??= error;
     const want = this.#want;
@@ -151,7 +236,6 @@ export class Reader {
     want?.reject(this.#error);
   }
 
-  /** What came and was not read; the reader is empty after. */
   take(): Buffer {
     const all = Buffer.concat(this.#chunks);
     this.#chunks = [];
@@ -161,6 +245,24 @@ export class Reader {
 
   #serve(): void {
     const want = this.#want;
+    if (want?.skip) {
+      while (want.n > 0 && this.#chunks.length > 0) {
+        const chunk = this.#chunks[0]!;
+        if (chunk.length <= want.n) {
+          this.#chunks.shift();
+          want.n -= chunk.length;
+          this.#length -= chunk.length;
+        } else {
+          this.#chunks[0] = chunk.subarray(want.n);
+          this.#length -= want.n;
+          want.n = 0;
+        }
+      }
+      if (want.n > 0) return;
+      this.#want = undefined;
+      want.resolve(Buffer.alloc(0));
+      return;
+    }
     if (!want || this.#length < want.n) return;
     const all = this.#chunks.length === 1 ? this.#chunks[0]! : Buffer.concat(this.#chunks);
     const rest = all.subarray(want.n);
@@ -171,13 +273,10 @@ export class Reader {
   }
 }
 
-/** Both directions of one RFB conversation. */
 export interface Channel {
   read(n: number): Promise<Buffer>;
   write(data: Buffer): void;
 }
-
-// ---- Signing in ----
 
 async function reasonText(channel: Channel): Promise<string> {
   const length = (await channel.read(4)).readUInt32BE(0);
@@ -187,15 +286,11 @@ async function reasonText(channel: Channel): Promise<string> {
 function unsupported(types: readonly number[]): VncError {
   const names = types.map((type) => `${type}${SECURITY_NAMES[type] ? ` (${SECURITY_NAMES[type]})` : ""}`).join(", ");
   return new VncError(
-    `it offers only these ways to sign in: ${names}. Pots signs in with None (1) or VncAuth (2), the VNC password; set the VNC server to offer VncAuth (on this computer only, TLS adds nothing)`,
+    `it offers only these ways to sign in: ${names}. Pots signs in with None (1), VncAuth (2), the VNC password, or Apple Remote Desktop (30), a user name and password; set the VNC server to offer one of them (on this computer only, TLS adds nothing)`,
   );
 }
 
-/**
- * Sign in to a VNC server as its client: the protocol version (3.3, 3.7 or 3.8; newer servers and Apple's speak 3.8),
- * then None when the server offers it, else VncAuth with the password.
- */
-async function signIn(channel: Channel, target: VncTarget): Promise<void> {
+async function signIn(channel: VncConnection, target: VncTarget): Promise<void> {
   const version = (await channel.read(12)).toString("latin1");
   const match = /^RFB (\d{3})\.(\d{3})\n$/.exec(version);
   if (!match) throw new VncError(`it does not speak VNC: it began with ${JSON.stringify(version)}`);
@@ -213,33 +308,52 @@ async function signIn(channel: Channel, target: VncTarget): Promise<void> {
     const count = (await channel.read(1))[0]!;
     if (count === 0) throw new VncError(`it refused the connection: ${await reasonText(channel)}`);
     const types = [...(await channel.read(count))];
-    type = types.includes(SECURITY_NONE) ? SECURITY_NONE : types.includes(SECURITY_VNC) ? SECURITY_VNC : 0;
+    if (target.user !== undefined && target.password && types.includes(SECURITY_ARD)) type = SECURITY_ARD;
+    else type = types.includes(SECURITY_NONE) ? SECURITY_NONE : types.includes(SECURITY_VNC) ? SECURITY_VNC : 0;
+    if (type === 0 && types.includes(SECURITY_ARD)) {
+      throw new VncError(
+        `it asks for a user name and password (Apple Remote Desktop, 30), and ${target.passwordFile ?? 'bot.json\'s "vnc"'} has ${target.password ? "no VNC_USER" : "no password"}`,
+      );
+    }
     if (type === 0) throw unsupported(types);
     channel.write(Buffer.from([type]));
   }
+  if (target.requireApple && type !== SECURITY_ARD) throw new VncError("it does not offer Apple Remote Desktop's account sign-in (30), the only one that takes a Mac login");
   if (type === SECURITY_VNC) {
     if (!target.password) throw new VncError('it asks for a password, and bot.json\'s "vnc" has no "passwordFile"');
     const challenge = await channel.read(16);
     channel.write(vncAuthResponse(target.password, challenge));
+  } else if (type === SECURITY_ARD) {
+    const file = target.passwordFile ?? 'bot.json\'s "vnc"';
+    if (!target.requireApple) throw new VncError(`it asks for a user name and password (Apple Remote Desktop, 30), and Pots sends the ones in ${file} only to Apple Screen Sharing on a Mac, which it could not check here`);
+    try {
+      await target.requireApple(channel.socket.localPort!);
+    } catch (error) {
+      const why = error instanceof Error ? error.message : String(error);
+      throw new VncError(`Pots could not verify that it is Apple Screen Sharing, so it did not send the user name and password in ${file}. The check failed: ${why}`);
+    }
+    const head = await channel.read(4);
+    const keyLength = head.readUInt16BE(2);
+    const prime = await channel.read(keyLength);
+    const serverKey = await channel.read(keyLength);
+    channel.write(await ardAuthResponse(target.user!, target.password!, head.subarray(0, 2), prime, serverKey));
   }
-  // 3.3 and 3.7 send no result for None.
-  if (ours === 8 || type === SECURITY_VNC) {
+  // 3.3 and 3.7 send no SecurityResult for None: https://github.com/rfbproto/rfbproto/blob/3e750973cfce804d2885e6c44127dc5727f1a211/rfbproto.rst?plain=1#L458-L469
+  if (ours === 8 || type !== SECURITY_NONE) {
     const result = (await channel.read(4)).readUInt32BE(0);
     if (result !== 0) {
       const why = ours === 8 ? await reasonText(channel).catch(() => "") : "";
       if (type === SECURITY_VNC) throw new VncError(`it refused the password in ${target.passwordFile ?? "the password file"}${why ? `: ${why}` : ""}`);
+      if (type === SECURITY_ARD) throw new AppleLoginRefused(`the VNC server at ${VNC_HOST}:${target.port}: it refused the user name and password in ${target.passwordFile ?? "the password file"}${why ? `: ${why}` : ""}`);
       throw new VncError(`it refused the connection${why ? `: ${why}` : ""}`);
     }
   }
 }
 
-/** The start of a ServerInit message: the desktop's size, its pixel format and its name, as the bytes came. */
 export interface ServerInit {
   readonly width: number;
   readonly height: number;
-  readonly bytesPerPixel: number;
   readonly name: string;
-  /** The whole message, to pass on. */
   readonly bytes: Buffer;
 }
 
@@ -250,31 +364,26 @@ export async function readServerInit(channel: Channel): Promise<ServerInit> {
   return {
     width: head.readUInt16BE(0),
     height: head.readUInt16BE(2),
-    bytesPerPixel: Math.max(1, Math.ceil(head[4]! / 8)),
     name: name.toString("utf8"),
     bytes: Buffer.concat([head, name]),
   };
 }
 
-// ---- Connections of Pots' own ----
-
-/** A signed-in connection to the VNC server. */
 export interface VncConnection extends Channel {
   readonly socket: Socket;
   readonly reader: Reader;
-  /** Stop reading into the reader: what came and was not read, and every chunk after it, goes to sink. */
+  skip(n: number): Promise<void>;
   handOver(sink: (chunk: Buffer) => void): void;
 }
 
 function connectionProblem(error: unknown, port: number): VncError {
-  if (error instanceof VncProblem) return error;
-  if (error instanceof VncError) return new VncProblem(`the VNC server at ${VNC_HOST}:${port}: ${error.message}`);
+  if (error instanceof VncErrorNamingServer) return error;
+  if (error instanceof VncError) return new VncErrorNamingServer(`the VNC server at ${VNC_HOST}:${port}: ${error.message}`);
   const code = (error as NodeJS.ErrnoException).code;
-  if (code === "ECONNREFUSED") return new VncProblem(`no VNC server listens at ${VNC_HOST}:${port} (the port of "vnc" in bot.json)`);
-  return new VncProblem(`could not talk to the VNC server at ${VNC_HOST}:${port}: ${code ?? (error instanceof Error ? error.message : String(error))}`);
+  if (code === "ECONNREFUSED") return new VncErrorNamingServer(`no VNC server listens at ${VNC_HOST}:${port} (the port of "vnc" in bot.json)`);
+  return new VncErrorNamingServer(`could not talk to the VNC server at ${VNC_HOST}:${port}: ${code ?? (error instanceof Error ? error.message : String(error))}`);
 }
 
-/** Connect to the VNC server on this computer and sign in, within timeoutMs. */
 export async function connectVnc(target: VncTarget, timeoutMs: number): Promise<VncConnection> {
   const socket = connect({ host: VNC_HOST, port: target.port });
   socket.setNoDelay(true);
@@ -288,6 +397,7 @@ export async function connectVnc(target: VncTarget, timeoutMs: number): Promise<
     socket,
     reader,
     read: (n) => reader.read(n),
+    skip: (n) => reader.skip(n),
     write: (data) => {
       socket.write(data);
     },
@@ -317,7 +427,6 @@ export async function connectVnc(target: VncTarget, timeoutMs: number): Promise<
   }
 }
 
-/** A connection of Pots' own that shares the desktop with the others: sign in, ClientInit (shared), ServerInit. */
 async function withSession<T>(target: VncTarget, timeoutMs: number, work: (connection: VncConnection, init: ServerInit) => Promise<T>): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   const connection = await connectVnc(target, timeoutMs);
@@ -329,7 +438,7 @@ async function withSession<T>(target: VncTarget, timeoutMs: number, work: (conne
     Math.max(1, deadline - Date.now()),
   );
   try {
-    connection.write(Buffer.from([1]));
+    connection.write(CLIENT_INIT_SHARED);
     const init = await readServerInit(connection);
     return await work(connection, init);
   } catch (error) {
@@ -348,29 +457,38 @@ function setEncodings(encodings: readonly number[]): Buffer {
   return message;
 }
 
-function updateRequest(incremental: boolean): Buffer {
-  const message = Buffer.alloc(10);
-  message[0] = 3;
-  message[1] = incremental ? 1 : 0;
-  message.writeUInt16BE(1, 6);
-  message.writeUInt16BE(1, 8);
+const PROBE_BYTES_PER_PIXEL = 2;
+function setPixelFormat(): Buffer {
+  const message = Buffer.alloc(20);
+  message[4] = 8 * PROBE_BYTES_PER_PIXEL;
+  message[5] = 16;
+  message[7] = 1;
+  message.writeUInt16BE(31, 8);
+  message.writeUInt16BE(63, 10);
+  message.writeUInt16BE(31, 12);
+  message[14] = 11;
+  message[15] = 5;
+  message[16] = 0;
   return message;
 }
 
-/** The keysyms of the keys Pots presses itself. */
-export const KEYSYM = { enter: 0xff0d, control: 0xffe3 } as const;
+function updateRequest(incremental: boolean, init: ServerInit): Buffer {
+  const message = Buffer.alloc(10);
+  message[0] = 3;
+  message[1] = incremental ? 1 : 0;
+  message.writeUInt16BE(init.width, 6);
+  message.writeUInt16BE(init.height, 8);
+  return message;
+}
 
-/** A key that a connection of Pots' own presses on the desktop. */
+export const KEYSYM = { enter: 0xff0d, control: 0xffe3, shift: 0xffe1, super: 0xffeb, backspace: 0xff08 } as const;
+
 export interface KeyPresser {
-  /** Press and let go of the key with this keysym: a character's is its Latin-1 code. */
-  press(keysym: number): Promise<void>;
+  press(keysym: number, modifier?: number): Promise<void>;
+  type(text: string): void;
   close(): void;
 }
 
-/**
- * A connection of Pots' own that presses keys, shared with the other connections, until close(). Each key goes down
- * and up a moment apart, as a person types.
- */
 export async function openKeyPresser(target: VncTarget, timeoutMs = 10_000): Promise<KeyPresser> {
   const deadline = Date.now() + timeoutMs;
   const connection = await connectVnc(target, timeoutMs);
@@ -382,41 +500,58 @@ export async function openKeyPresser(target: VncTarget, timeoutMs = 10_000): Pro
     Math.max(1, deadline - Date.now()),
   );
   try {
-    connection.write(Buffer.from([1]));
+    connection.write(CLIENT_INIT_SHARED);
     const init = await readServerInit(connection);
-    // UltraVNC takes a client's keys only once it asked for the screen: one pixel, and its answer.
+    connection.write(setPixelFormat());
     connection.write(setEncodings([0]));
-    connection.write(updateRequest(false));
-    await nextUpdate(connection, init.bytesPerPixel);
+    connection.write(updateRequest(false, init));
+    await nextUpdate(connection);
   } catch (error) {
     connection.socket.destroy();
     throw connectionProblem(error, target.port);
   } finally {
     clearTimeout(timer);
   }
-  // What the server sends from now on is not read.
   connection.handOver(() => {});
+  const port = target.port;
+  const check = () => {
+    if (connection.socket.destroyed) throw new VncError(`the VNC server at ${VNC_HOST}:${port} closed the connection`);
+  };
   const key = (keysym: number, down: boolean) => {
     const message = Buffer.alloc(8);
     message[0] = 4;
     message[1] = down ? 1 : 0;
     message.writeUInt32BE(keysym, 4);
-    connection.write(message);
+    return message;
   };
   const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
   return {
-    press: async (keysym) => {
-      if (connection.socket.destroyed) throw new VncError(`the VNC server at ${VNC_HOST}:${target.port} closed the connection`);
-      key(keysym, true);
-      await pause(40);
-      key(keysym, false);
-      await pause(60);
+    press: async (keysym, modifier) => {
+      check();
+      if (modifier !== undefined) connection.write(key(modifier, true));
+      connection.write(key(keysym, true));
+      await pause(KEY_HOLD_MS);
+      connection.write(key(keysym, false));
+      if (modifier !== undefined) connection.write(key(modifier, false));
+      await pause(KEY_GAP_MS);
+    },
+    type: (text) => {
+      check();
+      const events: Buffer[] = [];
+      for (const char of text) {
+        const code = char.codePointAt(0)!;
+        const sym = code <= 0xff ? code : 0x01000000 | code;
+        const capital = char !== char.toLowerCase() && char === char.toUpperCase();
+        if (capital) events.push(key(KEYSYM.shift, true));
+        events.push(key(sym, true), key(sym, false));
+        if (capital) events.push(key(KEYSYM.shift, false));
+      }
+      connection.write(Buffer.concat(events));
     },
     close: () => connection.socket.end(),
   };
 }
 
-/** An ExtendedDesktopSize rectangle: why it came (0 the server, 1 this client's request, 2 another client), its result, the size, the screens. */
 interface LayoutRect {
   reason: number;
   status: number;
@@ -425,11 +560,7 @@ interface LayoutRect {
   screens: Buffer;
 }
 
-/**
- * The ExtendedDesktopSize rectangles of the next framebuffer update, skipping the server's other messages. Only raw
- * pixels and the two size pseudo-encodings can come, since these are all the connection asks for.
- */
-async function nextUpdate(connection: VncConnection, bytesPerPixel: number): Promise<LayoutRect[]> {
+async function nextUpdate(connection: VncConnection): Promise<LayoutRect[]> {
   for (;;) {
     const type = (await connection.read(1))[0]!;
     if (type === 0) {
@@ -440,11 +571,11 @@ async function nextUpdate(connection: VncConnection, bytesPerPixel: number): Pro
         const rect = await connection.read(12);
         const [x, y, width, height] = [rect.readUInt16BE(0), rect.readUInt16BE(2), rect.readUInt16BE(4), rect.readUInt16BE(6)];
         const encoding = rect.readInt32BE(8);
-        if (encoding === 0) await connection.read(width * height * bytesPerPixel);
+        if (encoding === 0) await connection.skip(width * height * PROBE_BYTES_PER_PIXEL);
         else if (encoding === EXTENDED_DESKTOP_SIZE) {
           const screens = (await connection.read(4))[0]!;
           layouts.push({ reason: x, status: y, width, height, screens: await connection.read(16 * screens) });
-        } else if (encoding !== -223) throw new VncError(`it sent encoding ${encoding}, which Pots did not ask for`);
+        } else if (encoding !== DESKTOP_SIZE) throw new VncError(`it sent encoding ${encoding}, which Pots did not ask for`);
       }
       return layouts;
     }
@@ -458,38 +589,31 @@ async function nextUpdate(connection: VncConnection, bytesPerPixel: number): Pro
   }
 }
 
-/** Read updates until one has an ExtendedDesktopSize rectangle that matches; give up after a few updates. */
 async function layoutFrom(connection: VncConnection, init: ServerInit, wanted: (rect: LayoutRect) => boolean, updates: number): Promise<LayoutRect | undefined> {
   for (let index = 0; index < updates; index++) {
-    const found = (await nextUpdate(connection, init.bytesPerPixel)).find(wanted);
+    const found = (await nextUpdate(connection)).find(wanted);
     if (found) return found;
-    connection.write(updateRequest(true));
+    connection.write(updateRequest(true, init));
   }
   return undefined;
 }
 
-/**
- * The desktop's size now, and its screen layout when the server can change the size (it sends ExtendedDesktopSize).
- * A server that cannot says nothing about it, so the answer waits for one framebuffer update at most.
- */
 export function readDesktopLayout(target: VncTarget, timeoutMs = 10_000): Promise<DesktopLayout> {
   return withSession(target, timeoutMs, async (connection, init) => {
+    connection.write(setPixelFormat());
     connection.write(setEncodings([EXTENDED_DESKTOP_SIZE]));
-    connection.write(updateRequest(false));
+    connection.write(updateRequest(false, init));
     const layout = await layoutFrom(connection, init, () => true, 1);
     return { width: init.width, height: init.height, ...(layout ? { screens: layout.screens.toString("base64") } : {}) };
   });
 }
 
-/**
- * Set the desktop back to a layout read before: "same" when it is that already, "set" when the server changed it,
- * "unsupported" when the server cannot change its size, or "refused <status>" with the server's reason code.
- */
 export function restoreDesktopLayout(target: VncTarget, wanted: DesktopLayout, timeoutMs = 10_000): Promise<string> {
   return withSession(target, timeoutMs, async (connection, init) => {
     if (!wanted.screens) return init.width === wanted.width && init.height === wanted.height ? "same" : "unsupported";
+    connection.write(setPixelFormat());
     connection.write(setEncodings([EXTENDED_DESKTOP_SIZE]));
-    connection.write(updateRequest(false));
+    connection.write(updateRequest(false, init));
     const now = await layoutFrom(connection, init, () => true, 1);
     if (!now) return "unsupported";
     if (now.width === wanted.width && now.height === wanted.height && now.screens.toString("base64") === wanted.screens) return "same";
@@ -500,12 +624,11 @@ export function restoreDesktopLayout(target: VncTarget, wanted: DesktopLayout, t
     message.writeUInt16BE(wanted.height, 4);
     message[6] = screens.length / 16;
     connection.write(Buffer.concat([message, screens]));
-    connection.write(updateRequest(true));
-    const answer = await layoutFrom(connection, init, (rect) => rect.reason === 1, 8);
+    connection.write(updateRequest(true, init));
+    const answer = await layoutFrom(connection, init, (rect) => rect.reason === REQUESTED_BY_THIS_CLIENT, 8);
     if (!answer) throw new VncError("it did not answer the request to change the desktop's size");
     return answer.status === 0 ? "set" : `refused ${answer.status}`;
   });
 }
 
-/** The size of a layout, as people read it. */
 export const sizeText = (layout: { width: number; height: number }) => `${layout.width}×${layout.height}`;

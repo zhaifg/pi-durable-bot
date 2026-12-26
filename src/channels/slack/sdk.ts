@@ -8,58 +8,183 @@ import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import remarkStringify from "remark-stringify";
 import { unified } from "unified";
+import type { ConnectionChange } from "../../core/channel.ts";
+import { FLOW, type MarkdownNode } from "../markdown.ts";
 
-/** Slack message metadata type on messages the bot sends. The payload holds the send ID. */
 export const SEND_EVENT_TYPE = "pi_durable_bot_send";
 
-/**
- * Markdown read and written as the Chat SDK does (remark with GFM), and with emphasis that touches Chinese, Japanese or
- * Korean punctuation, as Slack shows it: "*日立列出的问题：*车队" is bold in Slack, and CommonMark alone reads its
- * asterisks as text.
- */
 const markdownReader = unified().use(remarkParse).use(remarkGfm).use(remarkCjkFriendly);
 const markdownWriter = unified().use(remarkStringify).use(remarkGfm).use(remarkCjkFriendly);
 
-/** A message's formatted text as Markdown. */
 export function markdownOfAst(ast: Message<unknown>["formatted"]): string {
   return markdownWriter.stringify(ast);
+}
+
+interface RunSide {
+  marker: string;
+  opens: boolean;
+  inner: number;
+  outer: number;
+}
+
+/**
+ * Slack reads markdown_text by CommonMark's rules for * and _ runs (https://spec.commonmark.org/0.31.2/#left-flanking-delimiter-run),
+ * but counts only ASCII punctuation as punctuation: to it the 。 in **"x"**。 is a letter, so the run does not close (https://github.com/Crokily/pi-durable-bot/pull/318).
+ * Such a neighbour goes as a character reference, as mdast-util-to-markdown sends a letter that keeps a run from forming (https://github.com/syntax-tree/mdast-util-to-markdown/blob/2.2.0/lib/util/encode-info.js).
+ */
+export function keepEmphasis(markdown: string): string {
+  if (!/[*_]/.test(markdown) || !/[^\x00-\x7f]/.test(markdown)) return markdown;
+  // micromark reads the text after a leading byte order mark: https://github.com/micromark/micromark/blob/4.0.3/packages/micromark/dev/lib/preprocess.js#L50-L54
+  const bom = markdown.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const source = markdown.slice(bom.length);
+  const written = markdownReader.parse(source) as MarkdownNode;
+  const sides: RunSide[] = [];
+  const codePointAt = (at: number) => (/[\udc00-\udfff]/.test(source[at] ?? "") ? at - 1 : at);
+  const past = (from: number, step: 1 | -1) => {
+    let at = from;
+    while (source[at] === source[from]) at += step;
+    return at;
+  };
+  const visit = (node: MarkdownNode) => {
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    if ((node.type === "emphasis" || node.type === "strong") && start !== undefined && end !== undefined) {
+      sides.push({ marker: source[start]!, opens: true, inner: past(start, 1), outer: codePointAt(past(start, -1)) });
+      sides.push({ marker: source[start]!, opens: false, inner: codePointAt(past(end - 1, -1)), outer: past(end - 1, 1) });
+    }
+    node.children?.forEach(visit);
+  };
+  visit(written);
+  const encoded = new Set<number>();
+  const slackClass = (at: number): "space" | "punctuation" | "other" => {
+    if (encoded.has(at)) return "punctuation";
+    const code = source.codePointAt(at);
+    if (code === undefined || /\s/u.test(String.fromCodePoint(code))) return "space";
+    return /[!-/:-@[-`{-~]/.test(String.fromCodePoint(code)) ? "punctuation" : "other";
+  };
+  const slackForms = ({ marker, opens, inner, outer }: RunSide) => {
+    const [before, after] = opens ? [slackClass(outer), slackClass(inner)] : [slackClass(inner), slackClass(outer)];
+    const left = after !== "space" && (after !== "punctuation" || before !== "other");
+    const right = before !== "space" && (before !== "punctuation" || after !== "other");
+    if (marker === "*") return opens ? left : right;
+    return opens ? left && (!right || before === "punctuation") : right && (!left || after === "punctuation");
+  };
+  for (let added = true; added; ) {
+    added = false;
+    for (const side of sides) {
+      if (slackForms(side) || slackClass(side.outer) !== "other") continue;
+      encoded.add(side.outer);
+      added = true;
+    }
+  }
+  if (!encoded.size) return markdown;
+  const withReferences = (offsets: number[]) => {
+    let out = "";
+    let at = 0;
+    for (const offset of offsets.sort((a, b) => a - b)) {
+      const code = source.codePointAt(offset)!;
+      out += `${source.slice(at, offset)}&#x${code.toString(16).toUpperCase()};`;
+      at = offset + String.fromCodePoint(code).length;
+    }
+    return out + source.slice(at);
+  };
+  const reading = (node: MarkdownNode) => JSON.stringify(node, (key, value) => (key === "position" ? undefined : value));
+  const misread: [number, number][] = [];
+  const compare = (writtenNode: MarkdownNode, sentNode: MarkdownNode) => {
+    if (reading(writtenNode) === reading(sentNode)) return;
+    if (FLOW.has(writtenNode.type) && writtenNode.children?.length === sentNode.children?.length) {
+      writtenNode.children!.forEach((child, i) => compare(child, sentNode.children![i]!));
+    } else misread.push([writtenNode.position?.start.offset ?? 0, writtenNode.position?.end.offset ?? source.length]);
+  };
+  const all = withReferences([...encoded]);
+  compare(written, markdownReader.parse(all) as MarkdownNode);
+  if (!misread.length) return bom + all;
+  const sent = withReferences([...encoded].filter((offset) => !misread.some(([from, to]) => offset >= from && offset < to)));
+  return reading(markdownReader.parse(sent) as MarkdownNode) === reading(written) ? bom + sent : markdown;
 }
 
 const pendingMetadata = new AsyncLocalStorage<{ event_type: string; event_payload: { send_id: string } }>();
 
 type Ack = (response?: Record<string, unknown>) => Promise<void>;
 
-/**
- * The Chat SDK Slack adapter, used only to translate between Slack and plain text.
- * Changes to its behavior:
- * - Socket events, interactions and slash commands go to `onSocketEvent`, which stores them, before the ack. The SDK
- *   acks first and routes through Chat handlers; this bot does neither.
- * - Posts made inside `postWithSendId` carry the send ID as message metadata, so a send can be found again. Such a post
- *   is not tried again when Slack's answer did not come (no answer, a broken connection, an HTTP error): Slack may have
- *   taken it. The channel looks for it by its send ID before it posts again. "Too many requests" is still tried again.
- * - Link previews are not awaited: the SDK waits for unfurls that only its own handlers would store.
- * - Slack's mrkdwn is read with emphasis next to CJK punctuation, as Slack shows it (markdownReader).
- * - A bare @name stays as written. The SDK makes it a Slack mention: of a person whose name it has seen, or else
- *   "<@name>", which Slack shows as that text when no person has that ID. The bot mentions people by address, which the
- *   channel turns into Slack mentions itself.
- */
+interface SocketClient {
+  start(): Promise<unknown>;
+  disconnect(): Promise<void>;
+  on(event: "connecting" | "connected" | "close", listener: () => void): void;
+  on(event: "error", listener: (error: Error) => void): void;
+  on(event: "ws_message", listener: (data: unknown) => void): void;
+}
+
+interface SocketSide {
+  socketClient: SocketClient | null;
+  socketTransportOptions(): { clientOptions?: Record<string, unknown> };
+}
+
 export class GatewaySlackAdapter extends SlackAdapter {
-  /** Every event, interaction and slash command, before the ack. */
   onSocketEvent?: (body: Record<string, unknown>, type: string) => Promise<void>;
   onSocketError?: (error: unknown) => void;
+  onConnection?: (change: ConnectionChange) => void;
+  #stopped = false;
 
   constructor(config: ConstructorParameters<typeof SlackAdapter>[0]) {
     const retryConfig: RetryOptions = { ...(config?.webClientOptions?.retryConfig ?? retryPolicies.tenRetriesInAboutThirtyMinutes) };
-    // p-retry stops trying when this throws. The Slack SDK passes its retryConfig to p-retry as it is.
+    /*
+     * p-retry stops trying when onFailedAttempt throws (https://github.com/sindresorhus/p-retry/blob/v4.6.2/index.js#L66-L71),
+     * and the Slack SDK passes its retryConfig to p-retry as it is (https://github.com/slackapi/node-slack-sdk/blob/b0e335b68e92c22a5195fe8ce6d05d3862690531/packages/web-api/src/WebClient.ts#L773).
+     */
     (retryConfig as { onFailedAttempt?: (error: { code?: string }) => void }).onFailedAttempt = (error) => {
       if (pendingMetadata.getStore() && (error.code === ErrorCode.RequestError || error.code === ErrorCode.HTTPError)) throw error;
     };
     super({ ...config, webClientOptions: { ...config?.webClientOptions, retryConfig } });
-    // The SDK's last step before a post: bare @names to <@name>, then emoji placeholders. Only the emoji are kept.
+    // The SDK's finalize turns bare @names into <@name>, then emoji placeholders: https://github.com/vercel/chat/blob/a8a5e71f338eb31a1439ecbcd6287ad48be95b43/packages/adapter-slack/src/markdown.ts#L346-L348
     (this.formatConverter as unknown as { finalize(text: string): string }).finalize = (text) => convertEmojiPlaceholders(text, "slack");
-    // The SDK's reading of a message: its mrkdwn as Markdown, then parsed; here with the CJK rules.
+    // The SDK reads a message's mrkdwn as Markdown, then parses it: https://github.com/vercel/chat/blob/a8a5e71f338eb31a1439ecbcd6287ad48be95b43/packages/adapter-slack/src/markdown.ts#L225-L227
     (this.formatConverter as unknown as { toAst(mrkdwn: string): Message<unknown>["formatted"] }).toAst = (mrkdwn) =>
       markdownReader.parse(slackMrkdwnToMarkdown(mrkdwn)) as Message<unknown>["formatted"];
+    const side = this as unknown as SocketSide;
+    const transport = side.socketTransportOptions.bind(this);
+    side.socketTransportOptions = () => ({ clientOptions: { ...transport().clientOptions, timeout: config?.webClientOptions?.timeout, retryConfig: { retries: 0 } } });
+  }
+
+  protected override async startSocketMode(): Promise<void> {
+    const starting = super.startSocketMode();
+    const client = (this as unknown as SocketSide).socketClient;
+    if (!client) return starting;
+    const gaveUp = Promise.withResolvers<never>();
+    let connected = false;
+    let dropped = false;
+    let reason: string | undefined;
+    const start = client.start.bind(client);
+    // After a close the SDK starts again, and nothing catches that start when it fails: https://github.com/slackapi/node-slack-sdk/blob/b0e335b68e92c22a5195fe8ce6d05d3862690531/packages/socket-mode/src/SocketModeClient.ts
+    client.start = () =>
+      start().catch((error: Error) => {
+        if (connected && !this.#stopped) this.onConnection?.({ state: "gave up", reason: error.message });
+        gaveUp.reject(error);
+        return new Promise(() => {});
+      });
+    client.on("connecting", () => {
+      if (this.#stopped) queueMicrotask(() => void client.disconnect());
+    });
+    client.on("error", (error) => void (reason = error.message));
+    client.on("ws_message", (data) => {
+      const text = String(data);
+      if (/"type":\s*"disconnect"/.test(text)) reason = `Slack said ${/"reason":\s*"([^"]+)"/.exec(text)?.[1] ?? "disconnect"}`;
+    });
+    client.on("close", () => {
+      if (!this.#stopped) this.onConnection?.({ state: "dropped", reason: reason ?? "the connection closed" });
+      dropped = true;
+      reason = undefined;
+    });
+    client.on("connected", () => {
+      if (connected || dropped) this.onConnection?.({ state: "back", replayed: false });
+      connected = true;
+    });
+    await Promise.race([starting, gaveUp.promise]);
+  }
+
+  override async disconnect(): Promise<void> {
+    this.#stopped = true;
+    await super.disconnect();
   }
 
   protected override async routeSocketEvent(
@@ -75,7 +200,7 @@ export class GatewaySlackAdapter extends SlackAdapter {
     try {
       await this.onSocketEvent(body, eventType);
     } catch (error) {
-      // No ack: Slack delivers the event again.
+      // Without an ack, Slack sends the event again: https://docs.slack.dev/apis/events-api/using-socket-mode#events
       this.onSocketError?.(error);
       return;
     }
@@ -99,12 +224,10 @@ export class GatewaySlackAdapter extends SlackAdapter {
     return links;
   }
 
-  /** Post Markdown into a Chat SDK thread ID, with the send ID in the message metadata. */
   postWithSendId(threadId: string, markdown: string, sendId: string) {
     return pendingMetadata.run({ event_type: SEND_EVENT_TYPE, event_payload: { send_id: sendId } }, () => this.postMessage(threadId, { markdown }));
   }
 
-  /** A Slack message as plain text: names, mentions and formatting resolved. */
   translate(event: SlackEvent): Promise<Message<unknown>> {
     return this.parseSlackMessage(event, this.encodeThreadId({ channel: event.channel ?? "", threadTs: event.thread_ts ?? event.ts ?? "" }));
   }

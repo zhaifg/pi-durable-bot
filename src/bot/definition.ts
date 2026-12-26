@@ -1,76 +1,46 @@
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Compaction, Thinking } from "../agent/agent.ts";
 import type { JudgeSetting } from "../agent/judge.ts";
 import { Effect, Schema } from "effect";
 import type { ChannelConfig } from "../core/channel.ts";
+import { socketAddress } from "../core/home.ts";
 import { OUTAGE_LINES, type OutageKey, RETIRED_OUTAGE_LINES } from "../core/outage.ts";
 
-/** bot.json: who the bot is and where it is. The agent may edit it; changes apply while running. */
 export interface BotDefinition {
   name: string;
-  /** "provider/modelId", any model pi can use. */
   model: string;
   thinking: Thinking;
-  /** Who judges events that do not mention the bot: "off" (every event wakes it), a classifier "provider/modelId", or "main" (its own model). */
   judge: JudgeSetting;
-  /**
-   * The channel accounts. Each may have wakeFrom: the addresses of the people, places and threads whose events may wake
-   * the bot there; the others' are only logged, as unlisted. Without it, everyone's may.
-   */
   channels: ChannelConfig[];
-  /**
-   * The environment of the bot's screen, such as {"DISPLAY": ":99"}, which the screen tool runs with. The bot writes it
-   * when it sets up or finds a desktop. Unset: the gateway's own screen variables.
-   */
   screen?: Record<string, string>;
-  /** The VNC server that shows the bot's screen on this computer, for desktop pages. The bot writes it when it sets one up. */
   vnc?: VncSetting;
-  /**
-   * What Pots posts for the bot where people wait on it while its model cannot answer, by key (OUTAGE_LINES), in the
-   * language of the bot's people. A key it does not set keeps the English default.
-   */
   outage?: Partial<Record<OutageKey, string>>;
   settings: BotSettings;
 }
 
-/** bot.json's vnc: a VNC server on this computer (127.0.0.1) and the file with its password. */
 export interface VncSetting {
   port: number;
-  /**
-   * KEY=value lines with VNC_PASSWORD, or a password file as vncpasswd writes it. A bare file name is in the secrets
-   * folder; a path may start with ~/. Unset: the server asks for no password.
-   */
   passwordFile?: string;
+  unlock?: boolean;
 }
 
 interface BotSettings {
-  /** Wait this long after the last event in a place before deciding on a wake. */
   debounceMs: number;
-  /** Never wait longer than this after the first event. */
   debounceMaxMs: number;
-  /** The judge wakes the bot when both answers are at least this probable. */
   judgeThreshold: number;
-  /** How many earlier messages of the place the judge sees. */
   judgeContextMessages: number;
-  /** pi-durable compaction, the fallback when the agent does not turn the page. Unset values fit the model's context window. */
   compaction: Compaction;
-  /** How many children may work at once. At the cap, the task tool says so and lists them. */
   maxChildren: number;
-  /** The memory, as Claude Code's autoMemoryEnabled: false, no memory section, no extraction, no tidy and no age note. */
   autoMemory: boolean;
-  /** The extraction pass after each run of the main agent, which saves what the run showed. */
   memoryExtraction: boolean;
-  /** The tidy: at most once a day, after 5 memory changes, it deletes expired and duplicate memories, shortens long index lines and corrects contradictions. */
   memoryTidy: boolean;
 }
 
 const DEFAULT_SETTINGS: BotSettings = {
   debounceMs: 3_000,
   debounceMaxMs: 20_000,
-  judgeThreshold: 0.5,
+  judgeThreshold: 0.35,
   judgeContextMessages: 20,
   compaction: {},
   maxChildren: 50,
@@ -80,7 +50,6 @@ const DEFAULT_SETTINGS: BotSettings = {
 };
 
 export const DEFAULT_MODEL = "openai/gpt-6.2-sol";
-/** No judge: every message that does not mention the bot comes to it, and it decides itself. */
 export const DEFAULT_JUDGE: JudgeSetting = "off";
 
 export function botPaths(dir: string) {
@@ -92,10 +61,8 @@ export function botPaths(dir: string) {
     responsibilities: join(dir, "responsibilities.md"),
     notes: join(dir, "notes.md"),
     workspace: join(dir, "workspace"),
-    /** Where the gateway saves the files of messages people sent, one folder per message; it deletes them 30 days later. */
     files: join(dir, "files", "tmp"),
     db: join(dir, "bot.sqlite"),
-    /** The bot's memory: one markdown file per memory, and MEMORY.md, their index. */
     memory: join(dir, "memory"),
     socket: controlAddress(dir),
     crashAfterSend: join(dir, "crash-after-send"),
@@ -108,31 +75,23 @@ export function botPaths(dir: string) {
     holdChildStart: join(dir, "hold-child-start"),
     crashBeforeMemoryPass: join(dir, "crash-before-memory-pass"),
     crashAfterModelBack: join(dir, "crash-after-model-back"),
-    /** A note from pots init: the bot is woken with it at its first start, then the file is removed. */
+    crashAfterCommandMove: join(dir, "crash-after-command-move"),
+    crashAfterCommandOutcome: join(dir, "crash-after-command-outcome"),
+    failCommandEnd: join(dir, "fail-command-end"),
+    breakCommandLog: join(dir, "break-command-log"),
     firstWake: join(dir, "first-wake.md"),
   };
 }
 
 export type BotPaths = ReturnType<typeof botPaths>;
 
-/**
- * The control endpoint of a bot: a Unix socket in its folder, or a named pipe on Windows. A Unix socket path must be
- * short (104 bytes on macOS), so a deep folder gets its socket in the temporary directory instead.
- */
-function controlAddress(dir: string): string {
-  const name = `pots-${createHash("sha256").update(process.platform === "win32" ? dir.toLowerCase() : dir).digest("hex").slice(0, 16)}`;
-  if (process.platform === "win32") return `\\\\.\\pipe\\${name}`;
-  const socket = join(dir, "control.sock");
-  return Buffer.byteLength(socket) < 100 ? socket : join(tmpdir(), `${name}.sock`);
-}
+const controlAddress = (dir: string): string => socketAddress(dir, "control.sock");
 
-/** A bot ID: lowercase letters, digits, "_" and "-". It names the bot's folder. */
 export const BOT_ID = /^[a-z0-9][a-z0-9_-]*$/;
 
 const PROVIDER_MODEL = /^[^/]+\/.+$/;
 const THINKING = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
-/** bot.json as a schema: the checks, the defaults and the types. */
 const Definition = Schema.Struct({
   name: Schema.Trim.check(Schema.isNonEmpty()),
   model: Schema.String.check(Schema.isPattern(PROVIDER_MODEL)).pipe(Schema.withDecodingDefaultKey(Effect.succeed(DEFAULT_MODEL))),
@@ -145,7 +104,6 @@ const Definition = Schema.Struct({
       Schema.Struct({
         id: Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9-]*$/)),
         type: Schema.String,
-        wakeFrom: Schema.optionalKey(Schema.Array(Schema.String)),
       }),
       [Schema.Record(Schema.String, Schema.Unknown)],
     ),
@@ -155,6 +113,7 @@ const Definition = Schema.Struct({
     Schema.Struct({
       port: Schema.Finite.check(Schema.makeFilter((port) => Number.isInteger(port) && port >= 1 && port <= 65_535)),
       passwordFile: Schema.optionalKey(Schema.String.check(Schema.isNonEmpty())),
+      unlock: Schema.optionalKey(Schema.Boolean),
     }),
   ),
   outage: Schema.optionalKey(Schema.Record(Schema.String, Schema.String.check(Schema.isNonEmpty()))),
@@ -177,7 +136,6 @@ const Definition = Schema.Struct({
 
 const validate = Schema.toStandardSchemaV1(Definition)["~standard"].validate;
 
-/** The message for the first problem in bot.json, in the words people know from earlier versions. */
 function problem(raw: unknown, issue: { message: string; path?: readonly (PropertyKey | { key: PropertyKey })[] | undefined }): string {
   const path = (issue.path ?? []).map((part) => (typeof part === "object" ? part.key : part));
   const channel = (raw as { channels?: { id?: unknown }[] }).channels?.[Number(path[1])];
@@ -193,7 +151,7 @@ function problem(raw: unknown, issue: { message: string; path?: readonly (Proper
     case "screen":
       return `"screen" must be an object of environment variables with text values, such as {"DISPLAY": ":99"}`;
     case "vnc":
-      return `"vnc" must be {"port": <the port of the VNC server on this computer>, "passwordFile": "<a file in the secrets folder>"}, such as {"port": 5900, "passwordFile": "vnc.env"}`;
+      return `"vnc" must be {"port": <the port of the VNC server on this computer>, "passwordFile": "<a file in the secrets folder>"}, such as {"port": 5900, "passwordFile": "vnc.env"}; optional "unlock" must be true or false`;
     case "thinking":
       return `"thinking" must be off, minimal, low, medium, high, xhigh or max`;
     case "outage":
@@ -201,17 +159,14 @@ function problem(raw: unknown, issue: { message: string; path?: readonly (Proper
     case "channels":
       if (path.length === 1) return `"channels" must be a list`;
       if (path[2] === "type") return `channel ${String(channel?.id)} needs a "type"`;
-      if (path[2] === "wakeFrom") return `channel ${String(channel?.id)}: "wakeFrom" must be a list of addresses, such as ["${String(channel?.id)}:@123456789"]`;
       return `every channel needs an "id" of lowercase letters, digits and dashes`;
     default:
       return `${path.join(".")}: ${issue.message}`;
   }
 }
 
-/** Fields of earlier versions that no longer count. A bot.json with them still loads, and the gateway says so. */
 const RETIRED = ["childModel", "childThinking"] as const;
 
-/** What to tell people about the retired fields this bot.json has; undefined when it has none. */
 function retiredNotice(raw: unknown): string | undefined {
   const found = RETIRED.filter((field) => typeof raw === "object" && raw !== null && Object.hasOwn(raw, field));
   if (found.length === 0) return undefined;
@@ -222,10 +177,6 @@ function retiredNotice(raw: unknown): string | undefined {
   );
 }
 
-/**
- * Read and check bot.json. Throws with a readable message when it is wrong. notice: what to tell people about fields
- * of earlier versions that it still has and that are ignored.
- */
 export function readDefinition(file: string): { definition: BotDefinition; text: string; notice?: string } {
   const text = readFileSync(file, "utf8");
   const raw: unknown = JSON.parse(text);
@@ -235,20 +186,12 @@ export function readDefinition(file: string): { definition: BotDefinition; text:
   const decoded = result.value;
   const unknown = Object.keys(decoded.outage ?? {}).find((key) => !Object.hasOwn(OUTAGE_LINES, key) && !RETIRED_OUTAGE_LINES.includes(key));
   if (unknown !== undefined) throw new Error(`${file}: ${problem(raw, { message: `unknown line ${unknown}`, path: ["outage"] })}`);
-  // Lines of earlier versions, which Pots no longer posts: dropped, and told.
   const retiredLines = Object.keys(decoded.outage ?? {}).filter((key) => RETIRED_OUTAGE_LINES.includes(key));
   const outage = decoded.outage === undefined ? undefined : Object.fromEntries(Object.entries(decoded.outage).filter(([key]) => !RETIRED_OUTAGE_LINES.includes(key)));
   const ids = new Set<string>();
   for (const channel of decoded.channels) {
     if (ids.has(channel.id)) throw new Error(`${file}: channel id ${channel.id} is used twice`);
     ids.add(channel.id);
-    // An address starts with its channel account's ID; anything else never matches an event.
-    const stranger = channel.wakeFrom?.find((address) => !address.startsWith(`${channel.id}:`) || address.length === channel.id.length + 1);
-    if (stranger !== undefined) {
-      throw new Error(
-        `${file}: channel ${channel.id}: ${JSON.stringify(stranger)} in "wakeFrom" is not an address of this channel; use the address the log gives, such as "${channel.id}:@123456789"`,
-      );
-    }
   }
   const notices = [
     retiredNotice(raw),
@@ -267,7 +210,7 @@ export function readDefinition(file: string): { definition: BotDefinition; text:
       judge: decoded.judge,
       channels: decoded.channels.map((channel) => ({ ...channel })),
       ...(decoded.screen === undefined ? {} : { screen: { ...decoded.screen } }),
-      ...(decoded.vnc === undefined ? {} : { vnc: { port: decoded.vnc.port, ...(decoded.vnc.passwordFile === undefined ? {} : { passwordFile: decoded.vnc.passwordFile }) } }),
+      ...(decoded.vnc === undefined ? {} : { vnc: { ...decoded.vnc } }),
       ...(outage === undefined ? {} : { outage: outage as Partial<Record<OutageKey, string>> }),
       settings: { ...decoded.settings, compaction: { ...decoded.settings.compaction } },
     },

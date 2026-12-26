@@ -1,0 +1,37 @@
+# Each TLA+ model in spec/ keeps in step with the code it names, or the pull request's description says why it still
+# holds: scripts/spec.ts. It runs again when the description is edited, so a reason added there counts without a push.
+# HEAD is GitHub's merge of the pull request into the base branch as it is now; HEAD^1 is the base that merge was built
+# on. The event's base.sha stays where the pull request started, so main's later changes would count as its own.
+name: Spec
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spec-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  spec:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      # The Markdown parser that reads the description as GitHub shows it.
+      - run: npm ci --ignore-scripts --omit=dev --no-audit --no-fund
+
+      - run: node scripts/spec.ts HEAD^1
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}

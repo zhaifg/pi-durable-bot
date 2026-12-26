@@ -1,14 +1,9 @@
 import type { DesktopView } from "./desktop.ts";
 
-// The desktop page: Pots' own HTML, never the bot's. The page is a shell: kit/desktop/desktop.js draws the person's view
-// of the desktop with noVNC (kit/desktop/novnc.js), and talks to Pots under the link's path (state, start, end, ws).
-// What the bot wrote shows only as text. The page's words come from here, in the person's language when Pots has it.
-
 export type Lang = "en" | "zh";
 
 const escape = (text: string) => text.replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!);
 
-/** The person's language: the first of the browser's languages that Pots has words for, else English. */
 export function pickLang(acceptLanguage: string | undefined): Lang {
   const ranges = (acceptLanguage ?? "")
     .split(",")
@@ -26,10 +21,6 @@ export function pickLang(acceptLanguage: string | undefined): Lang {
   return "en";
 }
 
-/**
- * The page's words. {bot}, {time}, {n} and the like are filled in where they are used; {bots} is the bot's name with the
- * possessive, as English writes it: Coly's desktop, Pots' desktop.
- */
 const WORDS = {
   en: {
     title: "{bots} desktop",
@@ -42,7 +33,8 @@ const WORDS = {
     start: "Start",
     continue: "Continue",
     fineResize: "When you start, {bots} desktop takes the shape of your screen if it can, and goes back when you hand it back.",
-    fineWhole: "When you start, you see {bots} whole desktop.",
+    fineWhole: "The link controls the whole desktop. You can zoom in on any part of it.",
+    fineArea: "Start at the spot {bot} marked. You can still use the whole desktop.",
     elsewhere: "This link is open on another device. Only the device that pressed Start first can use it.",
     busy: "Someone is using this desktop through another link right now. Try again when they are done.",
     unreachable: "Pots could not reach {bots} desktop, and has told {bot}. Try again in a moment.",
@@ -53,8 +45,15 @@ const WORDS = {
     task: "What to do",
     fold: "Fold",
     hintMeta: "The link ends at {time} · only this device can use it",
-    zoom: "Zoomed in {n}× · tap for the whole screen",
-    gestures: "Tap = click · drag with two fingers = scroll · pinch = zoom",
+    gestures: "Drag the controls to any edge. Open More to choose a screen or switch to trackpad mode. Tap to click. Slide to move the picture. To drag an item, hold until the ring appears, then move. With two fingers, tap to right-click, slide to scroll or pinch to zoom.",
+    direct: "Touch",
+    screens: "Screens",
+    screen: "Screen {n}",
+    chooseScreen: "Choose a screen",
+    pick: "Tap to zoom here. This won't click the desktop.",
+    back: "Back to step",
+    reset: "Reset view",
+    close: "Close",
     keyboard: "Keyboard",
     more: "More",
     done: "Done",
@@ -62,7 +61,7 @@ const WORDS = {
     hideTyped: "Hide what I type",
     enter: "Enter",
     closeKeyboard: "Close the keyboard",
-    upright: "Typing is easier with the phone upright.",
+    upright: "Turn upright to see more.",
     hintPassword: "Tap the password field on the screen, then the keyboard button.",
     hintCode: "Tap the code field on the screen, then the keyboard button.",
     hintText: "Tap the field on the screen, then the keyboard button.",
@@ -73,7 +72,7 @@ const WORDS = {
     paste: "Paste",
     reconnect: "Reconnect",
     trackpad: "Trackpad",
-    trackpadNote: "A finger moves the mouse, for small targets",
+    trackpadNote: "In trackpad mode, slide to move the pointer and tap to click there.",
     picture: "Picture",
     fitPhone: "Fit phone",
     fitWindow: "Fit window",
@@ -108,6 +107,8 @@ const WORDS = {
     endedRevokedText: "Ask {bot} for a new link if you still need the desktop.",
     notFound: "This link does not work",
     notFoundText: "It may have ended, or been taken back.",
+    notRunning: "{bot} isn't running",
+    notRunningText: "This page goes on by itself once {bot} runs again.",
   },
   zh: {
     title: "{bot} 的桌面",
@@ -120,7 +121,8 @@ const WORDS = {
     start: "开始",
     continue: "继续",
     fineResize: "开始后，{bot} 的桌面会尽量改成你屏幕的形状，交还时改回来",
-    fineWhole: "开始后会显示 {bot} 的整个桌面",
+    fineWhole: "能操作整个桌面，想看哪里都可以放大。",
+    fineArea: "先看 {bot} 标的地方。仍能操作整个桌面。",
     elsewhere: "这个链接已经在另一台设备上打开了。只有第一个按「开始」的设备能用。",
     busy: "现在有人在用另一个链接操作这台桌面，等他们用完再试。",
     unreachable: "Pots 连不上 {bot} 的桌面，已经告诉 {bot} 了。稍后再试。",
@@ -131,8 +133,15 @@ const WORDS = {
     task: "要做什么",
     fold: "收起",
     hintMeta: "链接 {time} 后失效 · 只有这台设备能用",
-    zoom: "已放大 {n}× · 点一下看整屏",
-    gestures: "点 = 点击 · 双指拖 = 滚动 · 双指捏 = 放大",
+    gestures: "按住悬浮按钮拖到任一边。点「更多」可以选屏幕或切换到触控板。轻点是点击，滑动挪画面。想拖动电脑上的东西，长按到出现圆环再拖。双指轻点是右键，滑动是滚轮，捏合能缩放。",
+    direct: "直点",
+    screens: "屏幕",
+    screen: "屏幕 {n}",
+    chooseScreen: "选一块屏幕",
+    pick: "点哪里就放大哪里，不会点到电脑。",
+    back: "回到这步",
+    reset: "还原画面",
+    close: "关闭",
     keyboard: "键盘",
     more: "更多",
     done: "完成",
@@ -140,7 +149,7 @@ const WORDS = {
     hideTyped: "遮住我打的字",
     enter: "回车",
     closeKeyboard: "收起键盘",
-    upright: "竖着拿更好打字",
+    upright: "转回竖屏看全输入框",
     hintPassword: "先点画面里的密码框，再点键盘按钮。",
     hintCode: "先点画面里的验证码框，再点键盘按钮。",
     hintText: "先点画面里的输入框，再点键盘按钮。",
@@ -150,8 +159,8 @@ const WORDS = {
     selectAll: "全选",
     paste: "粘贴",
     reconnect: "重连",
-    trackpad: "触控板模式",
-    trackpadNote: "手指滑动移动鼠标，适合点很小的东西",
+    trackpad: "触控板",
+    trackpadNote: "触控板模式下，滑动移指针，轻点按下。",
     picture: "画面",
     fitPhone: "匹配手机",
     fitWindow: "匹配窗口",
@@ -186,6 +195,8 @@ const WORDS = {
     endedRevokedText: "还需要的话，请 {bot} 再发一个链接。",
     notFound: "这个链接不能用",
     notFoundText: "它可能已经失效，或者被收回了。",
+    notRunning: "{bot} 没有在运行",
+    notRunningText: "{bot} 恢复运行后，这个页面会自动继续。",
   },
 } as const;
 
@@ -193,14 +204,9 @@ type Words = Record<keyof (typeof WORDS)["en"], string>;
 
 const fill = (text: string, values: Record<string, string>) => text.replace(/\{(\w+)\}/g, (all, key: string) => values[key] ?? all);
 
-/** A name with the English possessive: "Coly's", and "Pots'" for a name that ends in s. */
 export const possessive = (name: string) => (/s$/i.test(name) ? `${name}'` : `${name}'s`);
 
-/**
- * The headers of the desktop page and its answers: its scripts and styles come from this address only, it talks only
- * to this address (also by WebSocket, which some browsers do not count as 'self'), no page can frame it, and no other
- * window keeps a handle on it.
- */
+// 'self' matches ws: and wss: only from CSP Level 3 on: https://www.w3.org/TR/CSP3/#changes-from-level-2
 export function desktopHeaders(hosts: readonly (string | undefined)[]): Record<string, string> {
   const socket = [...new Set(hosts.filter((host): host is string => !!host && /^[A-Za-z0-9.:[\]-]+$/.test(host)))].map((host) => ` wss://${host} ws://${host}`).join("");
   return {
@@ -212,7 +218,6 @@ export function desktopHeaders(hosts: readonly (string | undefined)[]): Record<s
   };
 }
 
-/** What the page's script needs, as JSON in the page. */
 interface DesktopFacts {
   bot: string;
   lang: Lang;
@@ -220,18 +225,12 @@ interface DesktopFacts {
   input: string | null;
   area: readonly number[] | null;
   minutes: number;
-  /** process.platform of the computer whose desktop it is. */
   remote: string;
   words: Omit<Words, "tunnel">;
 }
 
-/** A line that starts with a number or a bullet, such as "1.", "2)", "(3)", "①" or "- ": the mark, and the rest. */
 const STEP = /^\s*(\d{1,2}[.)、）:：](?!\d)|[(（]\d{1,2}[)）]|[\u2460-\u2473\u2776-\u2793]|[-*•·–](?=\s))\s*(\S.*)$/;
 
-/**
- * The bot's text as HTML, for the start screen and the page's panel: a paragraph per line as the bot wrote it, and a
- * line that starts with a number or a bullet hangs under its mark, so steps read as a list.
- */
 export function textHtml(text: string): string {
   return text
     .replace(/\r\n?/g, "\n")
@@ -245,25 +244,23 @@ export function textHtml(text: string): string {
     .join("");
 }
 
-/** Text of more than one line, or longer than about two lines of a phone, reads better in the regular weight. */
 export function isLongText(text: string): boolean {
   const trimmed = text.trim();
   if (trimmed.includes("\n")) return true;
   let width = 0;
-  // A Chinese, Japanese or Korean character is about as wide as two Latin letters.
   for (const char of trimmed) width += /[\u1100-\u11ff\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]/.test(char) ? 2 : 1;
   return width > 90;
 }
 
-/** The kit's folder, relative to a desktop link's page (/d/<token>/), which keeps any path a proxy puts in front. */
 const KIT = "../../__pots/kit/desktop/";
+const WAIT_SCRIPT = "../../__pots/kit/init/wait.js";
 
 function page(lang: Lang, title: string, body: string, head = ""): string {
   return `<!doctype html>
 <html lang="${lang === "zh" ? "zh-CN" : "en"}">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=overlays-content">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-visual">
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex, nofollow">
 <meta name="color-scheme" content="light dark">
@@ -277,10 +274,8 @@ ${body}
 `;
 }
 
-/** The page of a link that is open or started: the start screen, and the script that does the rest. */
 export function renderDesktopPage(view: DesktopView, botName: string, options: { lang: Lang; quickTunnel: boolean; remote: string }): string {
   const words = Object.fromEntries(Object.entries(WORDS[options.lang]).map(([key, text]) => [key, fill(text, { bot: botName, bots: possessive(botName) })])) as Words;
-  // The page says it only when it is so; the script has no use for it.
   const { tunnel, ...scriptWords } = words;
   const facts: DesktopFacts = {
     bot: botName,
@@ -292,7 +287,7 @@ export function renderDesktopPage(view: DesktopView, botName: string, options: {
     remote: options.remote,
     words: scriptWords,
   };
-  // JSON in a script element that does not run: "<" is escaped so the text cannot end the element.
+  // "</script" in the text would end the element: https://html.spec.whatwg.org/multipage/scripting.html#restrictions-for-contents-of-script-elements
   const json = JSON.stringify(facts).replace(/</g, "\\u003c");
   const initial = escape(botName.trim().charAt(0).toUpperCase() || "P");
   return page(
@@ -308,15 +303,14 @@ export function renderDesktopPage(view: DesktopView, botName: string, options: {
   <div class="go">
     <p class="msg" id="start-msg" role="alert"></p>
     <button type="button" class="big" id="start-button" disabled>${escape(words.start)}</button>
-    <p class="fine">${escape(view.resizable ? words.fineResize : words.fineWhole)}</p>
+    <p class="fine">${escape(view.resizable ? words.fineResize : view.area ? words.fineArea : words.fineWhole)}</p>
   </div>
 </main>`,
     `<link rel="modulepreload" href="${KIT}novnc.js">\n<script type="module" src="${KIT}desktop.js"></script>\n`,
   );
 }
 
-/** The page of a link that ended, or of none. */
-export function renderDesktopEnded(state: "done" | "cannot" | "expired" | "revoked" | "missing", botName: string, lang: Lang): string {
+export function renderDesktopEnded(state: "done" | "cannot" | "expired" | "revoked" | "missing" | "not-running", botName: string, lang: Lang): string {
   const words = WORDS[lang];
   const [title, text] =
     state === "done"
@@ -327,11 +321,14 @@ export function renderDesktopEnded(state: "done" | "cannot" | "expired" | "revok
           ? [words.endedExpired, words.endedExpiredText]
           : state === "revoked"
             ? [words.endedRevoked, words.endedRevokedText]
-            : [words.notFound, words.notFoundText];
+            : state === "not-running"
+              ? [words.notRunning, words.notRunningText]
+              : [words.notFound, words.notFoundText];
   const values = { bot: botName || "the bot" };
   return page(
     lang,
     fill(title, values),
     `<main class="page ended"><div class="check ${state === "done" || state === "cannot" ? "good" : "gone"}" aria-hidden="true"></div><h1>${escape(fill(title, values))}</h1><p class="meta">${escape(fill(text, values))}</p></main>`,
+    state === "not-running" ? `<script type="module" src="${WAIT_SCRIPT}"></script>\n` : "",
   );
 }

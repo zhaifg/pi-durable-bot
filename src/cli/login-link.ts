@@ -5,26 +5,19 @@ import { openDatabase } from "../agent/agent.ts";
 import type { Models } from "@earendil-works/pi-ai";
 import { piLoginHelpers } from "../agent/models.ts";
 import { BIN_DIR, SECRETS_DIR } from "../core/home.ts";
-import { PageHost } from "../pages/host.ts";
+import { PageHost, QUICK_TUNNEL_STARTING } from "../pages/host.ts";
+import { sayWakes } from "../pages/links.ts";
 import { LOGIN_MINUTES } from "../pages/login.ts";
 import { readSettings, SETTINGS_FILE } from "../pages/settings.ts";
 import { BotPages } from "../pages/store.ts";
 
-// pots login --link: the login page when no bot can make the link, for example when its only login has expired. This
-// process runs a page server of its own for as long as the link works: at settings.json's publicUrl, on its pagePort,
-// or else on a free port with a Quick Tunnel of its own. It prints the link, waits until the person is done or the link
-// ends, and prints each login. Its link, its tunnel and their files are in a temporary folder, removed at the end.
-
 export interface LinkInput {
   readonly provider?: string;
   readonly text?: string;
-  /** Lines for the person or agent that runs the command. */
   readonly say: (line: string) => void;
-  /** Ends the link early, as Ctrl+C does; also while the page server and its tunnel start. */
   readonly signal?: AbortSignal;
 }
 
-/** The signal ended the command. */
 class Ended extends Error {}
 
 export async function loginLink(models: Models, input: LinkInput): Promise<void> {
@@ -34,11 +27,8 @@ export async function loginLink(models: Models, input: LinkInput): Promise<void>
   }
   const folder = mkdtempSync(join(tmpdir(), "pots-login-"));
   const settingsFile = join(folder, "settings.json");
-  // The public address and its port as Pots' own; without a publicUrl, any free port and a tunnel of this process.
   writeFileSync(settingsFile, JSON.stringify(settings.publicUrl ? { publicUrl: settings.publicUrl, pagePort: settings.pagePort } : {}));
   const quiet = () => {};
-  // Ctrl+C at any time: the steps that wait (the tunnel's address, the person) give way, the quick local ones end first,
-  // and the finally block stops everything.
   let stop = () => {};
   const ended = new Promise<never>((_, reject) => {
     stop = () => reject(new Ended());
@@ -58,8 +48,7 @@ export async function loginLink(models: Models, input: LinkInput): Promise<void>
       sql,
       secretsDir: SECRETS_DIR,
       name: () => "Pots",
-      // No bot to wake: the person or agent that runs the command reads it.
-      wake: async (note) => input.say(note.replace(/^login page: /, "")),
+      wakes: sayWakes(sql, (note) => input.say(note.replace(/^login page: /, ""))),
       print: quiet,
       login: { models: () => models, ...piLoginHelpers },
     });
@@ -72,6 +61,8 @@ export async function loginLink(models: Models, input: LinkInput): Promise<void>
     }
     host.register(pages);
     const linkEnded = new Promise<void>((resolve) => (pages!.login.onEnd = () => resolve()));
+    const addresses = host.addresses();
+    if (addresses.via === "quick-tunnel" && !addresses.address) input.say(QUICK_TUNNEL_STARTING);
     const login = host.login(pages, { ...(input.provider ? { provider: input.provider } : {}), ...(input.text ? { text: input.text } : {}) });
     making = login;
     const made = await until(login);
@@ -91,7 +82,6 @@ export async function loginLink(models: Models, input: LinkInput): Promise<void>
     await pages?.stopCleanup();
     await pages?.desktop.stop();
     await host.stop();
-    // A link still being made gives up once the host stopped; it may take back its link, so the database waits for it.
     await making?.catch(() => {});
     await sql.close();
     rmSync(folder, { recursive: true, force: true });

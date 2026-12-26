@@ -4,11 +4,8 @@ import { Argument, Command, Flag } from "effect/cli";
 import { nameProblem } from "../gateway/routines.ts";
 import { commandChild, control, otherCaller, printResult, resolveBot, userError } from "./control.ts";
 
-// The channel actions and the bot's own controls, for the agent's shell, its scripts and scheduled jobs, and people.
-
 const bot = Flag.String("bot").pipe(Flag.optional, Flag.withDescription("Which bot. Default: $POTS_BOT, or the only bot."));
 
-/** "-" reads standard input. */
 const textOrStdin = (value: string) => (value === "-" ? readFileSync(0, "utf8") : value);
 
 const send = Command.make(
@@ -16,7 +13,7 @@ const send = Command.make(
   {
     to: Argument.String("address").pipe(Argument.withDescription("A place, thread, message (reply in its thread) or person (DM).")),
     text: Argument.String("text").pipe(Argument.withDescription('The text, or "-" to read it from standard input.')),
-    id: Flag.String("id").pipe(Flag.optional, Flag.withDescription("A send ID. A message with the same ID is sent once; on some channels, a crash at the moment of the send can post it twice.")),
+    id: Flag.String("id").pipe(Flag.optional, Flag.withDescription("A send ID. A message with the same ID is sent once.")),
     bot,
   },
   (input) =>
@@ -84,12 +81,9 @@ const wake = Command.make(
       if (input.list) return yield* printResult(yield* control(id, "GET", "/wakes"));
       if (Option.isSome(input.cancel)) return yield* printResult(yield* control(id, "POST", "/wakes/cancel", { id: input.cancel.value }));
       const at = Option.isSome(input.in) ? Date.now() + (yield* duration(input.in.value)) : Option.isSome(input.at) ? yield* time(input.at.value) : Date.now();
-      // To another bot, the wake comes from the calling bot, unless --from or $POTS_FROM names its source; its ID goes
-      // only when the gateway takes it as a source.
       const caller = otherCaller(id);
       const callerSource = caller && caller !== "pages" && !nameProblem(caller, "--from") ? caller : undefined;
       const from = Option.getOrUndefined(input.from) ?? (process.env.POTS_FROM || callerSource);
-      // In a child's commands, the wake comes from that child; to another bot, from no child of its own.
       const child = commandChild(id);
       const body = { at, note: input.note, ...(from ? { from } : {}), ...(child ? { child } : {}), ...(Option.isSome(input.id) ? { id: input.id.value } : {}) };
       yield* printResult(yield* control(id, "POST", "/wake", body));
@@ -120,7 +114,6 @@ const children = Command.make(
   (input) =>
     Effect.gen(function* () {
       const id = yield* resolveBot(input.bot);
-      // In a child's commands, it stops only the children it started, and so none in another bot.
       const stopping = input.all || Option.isSome(input.stop);
       if (stopping && process.env.POTS_CHILD && otherCaller(id))
         return yield* Effect.fail(userError(`a child stops only children it started, in its own bot (${process.env.POTS_BOT}); not in ${id}`));
@@ -148,6 +141,11 @@ const routineAdd = Command.make(
       Flag.optional,
       Flag.withDescription("Start a child with this brief, without waking the bot. The child decides itself whether to wake the bot."),
     ),
+    model: Flag.String("model").pipe(Flag.optional, Flag.withDescription('For --child: the child\'s model, "provider/modelId". Default: the bot\'s model.')),
+    thinking: Flag.String("thinking").pipe(
+      Flag.optional,
+      Flag.withDescription("For --child: the child's thinking level: off, minimal, low, medium, high, xhigh or max. Default: xhigh."),
+    ),
     timeout: Flag.String("timeout").pipe(Flag.optional, Flag.withDescription("For --run: stop the command and what it started after this long. Default: 10m.")),
     bot,
   },
@@ -160,6 +158,8 @@ const routineAdd = Command.make(
       if (Option.isSome(input.note)) body.note = input.note.value;
       if (Option.isSome(input.run)) body.run = input.run.value;
       if (Option.isSome(input.child)) body.child = input.child.value;
+      if (Option.isSome(input.model)) body.model = input.model.value;
+      if (Option.isSome(input.thinking)) body.thinking = input.thinking.value;
       if (Option.isSome(input.timeout)) body.timeout = yield* duration(input.timeout.value);
       yield* printResult(yield* control(id, "POST", "/routines/add", body));
     }),

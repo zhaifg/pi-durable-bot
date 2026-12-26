@@ -1,14 +1,8 @@
-import { type Language, language } from "./language.ts";
+import { type Language, language } from "../core/language.ts";
 
-// What pots init, pots login and pots chat say to people, in the languages Pots speaks, chosen by the language of this
-// computer. Each language says the same things in its own words, written to ASD-STE100 (Simplified Technical English,
-// and the same rules in Chinese and Portuguese): short sentences, one thing in each, the reader's own words. Names of
-// products and commands stay as they are. What only a coding agent or a script reads, such as the errors of flags and
-// pots login --list, is English.
+const ended = (reason: string, mark: string): string => (/[.?!。？！]$/.test(reason.trim()) ? reason.trim() : reason.trim() + mark);
 
 export interface Words {
-  /** The language, in English, for a new bot's first instructions. */
-  name: string;
   intro: string;
   gitBashMissing: string;
   permission: (user: string) => string;
@@ -42,6 +36,7 @@ export interface Words {
   deviceCode: (url: string, code: string) => string;
   signInDone: string;
   signInFailed: (error: string) => string;
+  providerRefusedKey: string;
   signInAgain: string;
   cancelled: string;
   addingAgy: (source: string) => string;
@@ -63,6 +58,7 @@ export interface Words {
   serverKey: string;
   modelId: string;
   noModelList: (url: string) => string;
+  keyRefused: (url: string) => string;
   contextWindow: string;
   addedTo: (model: string, file: string) => string;
   notFoundIn: (model: string, file: string) => string;
@@ -78,8 +74,6 @@ export interface Words {
   setupLeft: (name: string) => string;
   leave: string;
   running: (name: string) => string;
-  /** What a new bot asks once its setup is done, to learn what the person wants it to do. */
-  firstQuestion: string;
   you: string;
   edited: string;
   reacted: (name: string, emoji: string) => string;
@@ -88,12 +82,51 @@ export interface Words {
   talking: (name: string) => string;
   working: (name: string) => string;
   couldNotWork: (name: string, error: string) => string;
+  brokenDefinition: (name: string, error: string) => string;
   asksForSecrets: (name: string, keys: string, file: string) => string;
   couldNotSave: (error: string) => string;
+  answeredElsewhere: string;
+  secretsAnswered: (saved: string, skipped: string) => string;
+  serviceFirst: (kind: string) => string;
+  oldGateway: (version: string) => string;
+  serviceStarting: string;
+  serviceDidNotStart: (seconds: number) => string;
+  serviceDoesNotAnswer: (seconds: number) => string;
+  gatewayGone: string;
+  restartOld: string;
+  noServicePage: string;
+  noServiceAfter: (reason: string) => string;
+  tunnelStarting: string;
+  tunnelSetupNote: string;
+  tunnelChatNote: string;
+  lanNote: string;
+  pageLost: (reason: string) => string;
+  restartService: string;
+  inTerminal: string;
+  noPage: (reason: string) => string;
+  whereSetUp: string;
+  inBrowser: string;
+  onLan: string;
+  openingPage: string;
+  openingChat: string;
+  ifNotOpened: (url: string) => string;
+  browserFailed: (browser: string, reason: string) => string;
+  openOnDevice: string;
+  linkFailed: (error: string) => string;
+  useLan: string;
+  pageWaiting: string;
+  pageWaitingOpen: string;
+  stopsAtLogout: (command: string) => string;
+  staysOn: string;
+  pageMade: (name: string) => string;
+  pageEnded: string;
+  chatOnDevice: string;
+  waitingModel: (name: string, cause: string) => string;
+  modelHeld: (name: string, model: string, why: string) => string;
+  helpers: (name: string, count: number) => string;
 }
 
 const en: Words = {
-  name: "English",
   intro: "Pots: an AI coworker that lives on your computer.",
   gitBashMissing: "On Windows, Pots runs commands with Git Bash. Install Git for Windows (https://git-scm.com/download/win). Then run pots init again.",
   permission: (user) =>
@@ -128,6 +161,7 @@ const en: Words = {
   deviceCode: (url, code) => `Go to ${url}. Type the code ${code}.`,
   signInDone: "Signed in.",
   signInFailed: (error) => `The sign-in did not work: ${error}`,
+  providerRefusedKey: "The provider refused this key. Pots did not save it.",
   signInAgain: "Sign in again.",
   cancelled: "Cancelled.",
   addingAgy: (source) => `Adding pi-agy (${source}) to the extensions of Pots…`,
@@ -146,9 +180,10 @@ const en: Words = {
   noModel: "No model works with this login.",
   whichServer: "Which server?",
   baseUrl: "Its OpenAI-compatible base URL",
-  serverKey: 'API key (keep "none" if it needs no key)',
+  serverKey: "API key (leave it empty if the server needs no key)",
   modelId: "Which model?",
   noModelList: (url) => `There is no model list at ${url}. Type the model ID`,
+  keyRefused: (url) => `The server at ${url} does not accept this key.`,
   contextWindow: "Its context window in tokens (Pots needs 32768 or more)",
   addedTo: (model, file) => `Added ${model} to ${file}.`,
   notFoundIn: (model, file) => `pi does not find ${model} in ${file}.`,
@@ -157,29 +192,69 @@ const en: Words = {
   staysIn: (model, file) => `${model} does not answer. It stays in ${file}.`,
   whatName: "What is its name?",
   created: (dir) => `Created ${dir}`,
-  noService: (name) => `Start the gateway with pots start. Then ${name} says hello. Talk to it with pots chat.`,
+  noService: (name) => `Start the gateway with pots start. Then ${name} says hello. Talk to it with pots chat, or in your browser with pots chat --browser.`,
   gatewayRuns: (name) => `The gateway runs. It starts ${name} in a few seconds.`,
   startingGateway: (kind) => `Starting the gateway (${kind}).`,
   installingService: (kind) => `Starting the gateway as a background service (${kind}). It starts again when you log in.`,
   setupLeft: (name) =>
-    `${name} is running. Setup has 2 more steps: screen access and your chat app. ${name} helps you with them below. It does all the work that it can do. It asks you only for the work that it cannot do.`,
-  leave: "To leave, press Ctrl+C. To continue later, type pots chat.",
-  running: (name) => `${name} is running. Talk to it with pots chat. It helps you finish the setup there.`,
-  firstQuestion: "Let's talk a little: what do you want me to do for you?",
+    `${name} is running. Setup has 2 more steps: screen access and your chat app. ${name} helps you with them below (pots chat --browser shows the same chat in your browser). It does all the work that it can do. It asks you only for the work that it cannot do.`,
+  leave: "To leave, press Ctrl+C. To continue later, type pots chat, or pots chat --browser for your browser.",
+  running: (name) => `${name} is running. Talk to it with pots chat, or in your browser with pots chat --browser. It helps you finish the setup there.`,
   you: "you",
   edited: "(edited)",
-  reacted: (name, emoji) => `${name} reacted :${emoji}:`,
+  reacted: (name, emoji) => `${name} reacted ${emoji}`,
   deleted: (name) => `${name} deleted a message`,
   notRunning: (name) => `${name} is not running. Your messages wait until it starts (pots service install, or pots start).`,
   talking: (name) => `You are talking to ${name}. To leave, press Ctrl+C.`,
   working: (name) => `${name} is working…`,
   couldNotWork: (name, error) => `${name} could not work: ${error}`,
+  brokenDefinition: (name, error) => `${name}'s bot.json has an error, so it keeps its last good settings: ${error}`,
   asksForSecrets: (name, keys, file) => `${name} asks for ${keys}. What you type does not show. It goes only to ${file}, and ${name} does not see it. Press Enter on an empty line to skip one.`,
   couldNotSave: (error) => `It was not saved: ${error}`,
+  answeredElsewhere: "This request was answered on the chat page already. Nothing was saved here.",
+  secretsAnswered: (saved, skipped) => [saved && `${saved} saved`, skipped && `skipped ${skipped}`].filter(Boolean).join("; "),
+  serviceFirst: (kind) => `First Pots starts its background service (${kind}): it serves the setup page, and it starts again when you log in.`,
+  oldGateway: (version) => `The Pots service that runs is older than this pots command (${version}). It has no setup page.`,
+  serviceStarting: "The Pots service is starting. On some computers this takes a minute.",
+  serviceDidNotStart: (seconds) => `the Pots service did not start within ${seconds} seconds (pots service logs shows why)`,
+  serviceDoesNotAnswer: (seconds) => `the Pots service did not answer within ${seconds} seconds (pots service logs shows why)`,
+  gatewayGone: "the Pots gateway that ran has stopped (its log shows why: pots service logs, or the terminal where it ran)",
+  restartOld: "the Pots service that runs is older than this pots command: run pots service restart, then pots init again",
+  noServicePage: "--no-service, and no Pots service runs to serve it",
+  noServiceAfter: (reason) => `The Pots service could not start (${reason}), so Pots does not try it again now.`,
+  tunnelStarting: "Starting a Cloudflare Quick Tunnel for the link: this takes up to a minute.",
+  tunnelSetupNote:
+    "This link goes through Cloudflare's free tunnel, as many websites do: Cloudflare relays what is typed on the page, such as a key, and can technically see it. If that matters to you, press Ctrl+C and set up in this terminal instead: pots init --terminal.",
+  tunnelChatNote:
+    "This link goes through Cloudflare's free tunnel, as many websites do: Cloudflare relays what is typed on the page, such as a key the bot asks for, and can technically see it. If that matters to you, answer such requests here with pots chat.",
+  lanNote: "This link is plain HTTP on your local network: use it only on a network that you trust, such as your home's. What is typed on the page, such as an API key, is not encrypted.",
+  pageLost: (reason) => `pots init cannot follow the setup page any more (${reason}). The page itself goes on; pots status shows the bot once it is made.`,
+  restartService: "Restart it now (pots service restart), then open the setup page",
+  inTerminal: "Set up here in the terminal",
+  noPage: (reason) => `No setup page: ${ended(reason, ".")} The setup goes on here in the terminal.`,
+  whereSetUp: "Where do you want to set up your bot?",
+  inBrowser: "In a browser on your phone or a computer (recommended)",
+  onLan: "In a browser on this network: plain HTTP, only on a network that you trust",
+  openingPage: "Opening the setup page in your browser.",
+  openingChat: "Opening the chat page in your browser.",
+  ifNotOpened: (url) => `If it did not open, open this address in a browser on this computer. Do not share it:\n  ${url}`,
+  browserFailed: (browser, reason) => `The browser in BROWSER (${browser}) did not start: ${reason}`,
+  openOnDevice: "Open this link on your phone or another computer. It works for an hour. Do not share it:",
+  linkFailed: (error) => `Pots cannot make a link for another device: ${error}`,
+  useLan: "Use a link on this network instead (plain HTTP: only on a network that you trust)?",
+  pageWaiting: "Waiting for the setup on the page. You can close this terminal: the page does not need it.",
+  pageWaitingOpen: "Waiting for the setup on the page. Keep this terminal open, and use another one for the command below.",
+  stopsAtLogout: (command) => `Pots stops when you log out of this computer, as when you close SSH. To keep it on, run this once as an administrator (root):\n  ${command}`,
+  staysOn: "Pots now stays on when you log out. You can close this terminal: the page does not need it.",
+  pageMade: (name) => `${name} is made and runs. It talks with you on the page; pots chat shows the same chat here.`,
+  pageEnded: "The setup link ended. For a new one, run pots init again.",
+  chatOnDevice: "Open this link on your phone or another computer. Do not share it:",
+  waitingModel: (name, cause) => `${name} waits for its model: ${cause} It tries again by itself; your messages are not lost.`,
+  modelHeld: (name, model, why) => `${name} does not use ${model} now: ${why}`,
+  helpers: (name, count) => `${name} has ${count} helper${count === 1 ? "" : "s"} at work.`,
 };
 
 const zh: Words = {
-  name: "Simplified Chinese",
   intro: "Pots：一个住在你电脑上的 AI 同事。",
   gitBashMissing: "在 Windows 上，Pots 用 Git Bash 跑命令。请先装 Git for Windows（https://git-scm.com/download/win），再运行 pots init。",
   permission: (user) => `Pots 会用你现在登录的电脑账户（${user}），完全接管这台电脑。它会跑命令、装软件、用屏幕、鼠标和键盘，事先不问你。最好给它一台单独的电脑或虚拟机。继续吗？`,
@@ -213,6 +288,7 @@ const zh: Words = {
   deviceCode: (url, code) => `打开 ${url}，输入代码 ${code}。`,
   signInDone: "已登录。",
   signInFailed: (error) => `登录没成功：${error}`,
+  providerRefusedKey: "服务商拒绝了这个密钥。Pots 没有保存它。",
   signInAgain: "重新登录。",
   cancelled: "已取消。",
   addingAgy: (source) => `正在把 pi-agy（${source}）加进 Pots 的扩展…`,
@@ -231,9 +307,10 @@ const zh: Words = {
   noModel: "这个登录没有能用的模型。",
   whichServer: "哪种服务器？",
   baseUrl: "它的 OpenAI 兼容地址（base URL）",
-  serverKey: "API key（不需要的话，保留 none）",
+  serverKey: "API key（不需要密钥就留空）",
   modelId: "哪个模型？",
   noModelList: (url) => `${url} 没有模型列表。输入模型 ID`,
+  keyRefused: (url) => `${url} 的服务器不接受这个密钥。`,
   contextWindow: "它的上下文长度，单位 token（Pots 要 32768 以上）",
   addedTo: (model, file) => `已把 ${model} 加进 ${file}。`,
   notFoundIn: (model, file) => `pi 在 ${file} 里找不到 ${model}。`,
@@ -242,28 +319,66 @@ const zh: Words = {
   staysIn: (model, file) => `${model} 没有回应。它还留在 ${file} 里。`,
   whatName: "叫它什么？",
   created: (dir) => `已创建 ${dir}`,
-  noService: (name) => `用 pots start 启动网关，${name} 就会打招呼。用 pots chat 和它聊。`,
+  noService: (name) => `用 pots start 启动网关，${name} 就会打招呼。用 pots chat 和它聊，或用 pots chat --browser 在浏览器里聊。`,
   gatewayRuns: (name) => `网关在运行，几秒内会启动 ${name}。`,
   startingGateway: (kind) => `正在启动网关（${kind}）。`,
   installingService: (kind) => `正在把网关装成后台服务（${kind}）。以后你登录电脑，它会自己启动。`,
-  setupLeft: (name) => `${name} 启动了。设置还剩 2 步：开屏幕权限、连聊天软件。${name} 在下面带你做完。它能做的，它自己做；做不了的，才找你。`,
-  leave: "要走开，按 Ctrl+C。回来时输入 pots chat，接着做。",
-  running: (name) => `${name} 启动了。用 pots chat 和它聊，它会带你做完设置。`,
-  firstQuestion: "我们简单聊聊吧：你希望我帮你做些什么？",
+  setupLeft: (name) => `${name} 启动了。设置还剩 2 步：开屏幕权限、连聊天软件。${name} 在下面带你做完（pots chat --browser 在浏览器里打开同一个对话）。它能做的，它自己做；做不了的，才找你。`,
+  leave: "要走开，按 Ctrl+C。回来时输入 pots chat 接着做，或用 pots chat --browser 在浏览器里接着做。",
+  running: (name) => `${name} 启动了。用 pots chat 和它聊，或用 pots chat --browser 在浏览器里聊，它会带你做完设置。`,
   you: "你",
   edited: "（改过）",
-  reacted: (name, emoji) => `${name} 回应了 :${emoji}:`,
+  reacted: (name, emoji) => `${name} 回应了 ${emoji}`,
   deleted: (name) => `${name} 删了一条消息`,
   notRunning: (name) => `${name} 没在运行。你的消息会等它启动（pots service install 或 pots start）。`,
   talking: (name) => `你在和 ${name} 聊天。要走开，按 Ctrl+C。`,
   working: (name) => `${name} 正在干活…`,
   couldNotWork: (name, error) => `${name} 没法干活：${error}`,
+  brokenDefinition: (name, error) => `${name} 的 bot.json 有错，它先用上一次能用的设置：${error}`,
   asksForSecrets: (name, keys, file) => `${name} 要 ${keys}。你输入的内容不显示，只写进 ${file}，${name} 看不到。直接按回车，就跳过这一项。`,
   couldNotSave: (error) => `没存上：${error}`,
+  answeredElsewhere: "这个请求已经在聊天页面上回答了。这里没有保存任何内容。",
+  secretsAnswered: (saved, skipped) => [saved && `已保存 ${saved}`, skipped && `已跳过 ${skipped}`].filter(Boolean).join("；"),
+  serviceFirst: (kind) => `Pots 先启动后台服务（${kind}）：设置页面由它提供。以后你登录电脑，它会自己启动。`,
+  oldGateway: (version) => `正在运行的 Pots 服务比这个 pots 命令（${version}）旧，没有设置页面。`,
+  serviceStarting: "Pots 后台服务正在启动，有的电脑上要一分钟左右。",
+  serviceDidNotStart: (seconds) => `Pots 后台服务 ${seconds} 秒内没有启动（pots service logs 里有原因）`,
+  serviceDoesNotAnswer: (seconds) => `Pots 后台服务 ${seconds} 秒内没有应答（pots service logs 里有原因）`,
+  gatewayGone: "刚才在运行的 Pots 网关停了（它的日志里有原因：pots service logs，或它运行的那个终端）",
+  restartOld: "正在运行的 Pots 服务比这个 pots 命令旧：先运行 pots service restart，再运行 pots init",
+  noServicePage: "用了 --no-service，也没有 Pots 服务在运行来提供它",
+  noServiceAfter: (reason) => `Pots 服务启动不了（${reason}），所以现在不再试。`,
+  tunnelStarting: "正在为链接启动 Cloudflare Quick Tunnel，最多要一分钟。",
+  tunnelSetupNote: "这个链接经过 Cloudflare 的免费通道，很多网站都这样用：Cloudflare 转发页面上输入的内容（比如密钥），技术上能看到。如果你在意，可以按 Ctrl+C，改在这个终端里设置：pots init --terminal。",
+  tunnelChatNote: "这个链接经过 Cloudflare 的免费通道，很多网站都这样用：Cloudflare 转发页面上输入的内容（比如 bot 要的密钥），技术上能看到。如果你在意，可以在这里用 pots chat 填写这类请求。",
+  lanNote: "这个链接是你局域网里的普通 HTTP：只在你信任的网络里用，比如家里的网络。页面上输入的内容（比如 API key）不加密。",
+  pageLost: (reason) => `pots init 没法再跟进设置页面（${reason}）。页面本身照常；bot 建好后，pots status 会显示它。`,
+  restartService: "现在重启它（pots service restart），然后打开设置页面",
+  inTerminal: "在这个终端里设置",
+  noPage: (reason) => `没法用设置页面：${ended(reason, "。")}下面在终端里接着设置。`,
+  whereSetUp: "你想在哪里设置你的 bot？",
+  inBrowser: "在手机或电脑的浏览器里（推荐）",
+  onLan: "在这个网络里的浏览器上：普通 HTTP，只在你信任的网络里用",
+  openingPage: "正在浏览器里打开设置页面。",
+  openingChat: "正在浏览器里打开聊天页面。",
+  ifNotOpened: (url) => `如果没打开，在这台电脑的浏览器里打开这个地址。不要分享给别人：\n  ${url}`,
+  browserFailed: (browser, reason) => `BROWSER 里的浏览器（${browser}）没能启动：${reason}`,
+  openOnDevice: "在手机或另一台电脑上打开这个链接。1 小时内有效。不要分享给别人：",
+  linkFailed: (error) => `Pots 没法生成给其他设备用的链接：${error}`,
+  useLan: "改用这个网络里的链接吗？（普通 HTTP，只在你信任的网络里用）",
+  pageWaiting: "正在等你在页面上完成设置。可以关掉这个终端：页面不需要它。",
+  pageWaitingOpen: "正在等你在页面上完成设置。先别关这个终端，在另一个终端里运行下面的命令。",
+  stopsAtLogout: (command) => `你一退出这台电脑的登录（比如断开 SSH），Pots 就会停。要让它一直运行，请用管理员（root）身份运行一次这条命令：\n  ${command}`,
+  staysOn: "现在你退出登录后，Pots 也会一直运行。可以关掉这个终端：页面不需要它。",
+  pageMade: (name) => `${name} 建好了，正在运行。它在页面上和你聊；pots chat 在这里显示同一个聊天。`,
+  pageEnded: "设置链接已失效。要新的，请再运行 pots init。",
+  chatOnDevice: "在手机或另一台电脑上打开这个链接。不要分享给别人：",
+  waitingModel: (name, cause) => `${name} 在等它的模型：${cause} 它会自己再试；你的消息不会丢。`,
+  modelHeld: (name, model, why) => `${name} 现在不用 ${model}：${why}`,
+  helpers: (name, count) => `${name} 有 ${count} 个助手在干活。`,
 };
 
 const pt: Words = {
-  name: "Brazilian Portuguese",
   intro: "Pots: um colega de trabalho com IA que vive no seu computador.",
   gitBashMissing: "No Windows, o Pots usa o Git Bash para executar comandos. Instale o Git for Windows (https://git-scm.com/download/win). Depois, execute pots init de novo.",
   permission: (user) =>
@@ -298,6 +413,7 @@ const pt: Words = {
   deviceCode: (url, code) => `Abra ${url}. Digite o código ${code}.`,
   signInDone: "Conectado.",
   signInFailed: (error) => `Não foi possível entrar: ${error}`,
+  providerRefusedKey: "O provedor recusou esta chave. O Pots não a salvou.",
   signInAgain: "Entre de novo.",
   cancelled: "Cancelado.",
   addingAgy: (source) => `Adicionando o pi-agy (${source}) às extensões do Pots…`,
@@ -316,9 +432,10 @@ const pt: Words = {
   noModel: "Nenhum modelo funciona com esta conta.",
   whichServer: "Qual servidor?",
   baseUrl: "A URL base compatível com a OpenAI",
-  serverKey: 'Chave de API (deixe "none" se ele não precisa de chave)',
+  serverKey: "Chave de API (deixe em branco se o servidor não exigir uma chave)",
   modelId: "Qual modelo?",
   noModelList: (url) => `Não há lista de modelos em ${url}. Digite o ID do modelo`,
+  keyRefused: (url) => `O servidor em ${url} não aceita esta chave.`,
   contextWindow: "A janela de contexto, em tokens (o Pots precisa de 32768 ou mais)",
   addedTo: (model, file) => `${model} foi adicionado a ${file}.`,
   notFoundIn: (model, file) => `O pi não encontra ${model} em ${file}.`,
@@ -327,28 +444,68 @@ const pt: Words = {
   staysIn: (model, file) => `${model} não responde. Ele continua em ${file}.`,
   whatName: "Qual é o nome do seu bot?",
   created: (dir) => `Criado: ${dir}`,
-  noService: (name) => `Inicie o gateway com pots start. Depois, ${name} diz oi. Fale com ele com pots chat.`,
+  noService: (name) => `Inicie o gateway com pots start. Depois, ${name} diz oi. Fale com ele com pots chat, ou no navegador com pots chat --browser.`,
   gatewayRuns: (name) => `O gateway está rodando. Ele inicia ${name} em alguns segundos.`,
   startingGateway: (kind) => `Iniciando o gateway (${kind}).`,
   installingService: (kind) => `Iniciando o gateway como serviço em segundo plano (${kind}). Ele inicia de novo quando você entra no computador.`,
   setupLeft: (name) =>
-    `${name} está rodando. A configuração tem mais 2 passos: o acesso à tela e o seu app de chat. ${name} ajuda você com eles aqui embaixo. Ele faz tudo o que pode fazer. Ele pede a você só o que ele não pode fazer.`,
-  leave: "Para sair, aperte Ctrl+C. Para continuar depois, digite pots chat.",
-  running: (name) => `${name} está rodando. Fale com ele com pots chat. Lá, ele ajuda você a terminar a configuração.`,
-  firstQuestion: "Vamos conversar um pouco: o que você quer que eu faça por você?",
+    `${name} está rodando. A configuração tem mais 2 passos: o acesso à tela e o seu app de chat. ${name} ajuda você com eles aqui embaixo (pots chat --browser mostra a mesma conversa no navegador). Ele faz tudo o que pode fazer. Ele pede a você só o que ele não pode fazer.`,
+  leave: "Para sair, aperte Ctrl+C. Para continuar depois, digite pots chat, ou pots chat --browser para o navegador.",
+  running: (name) => `${name} está rodando. Fale com ele com pots chat, ou no navegador com pots chat --browser. Lá, ele ajuda você a terminar a configuração.`,
   you: "você",
   edited: "(editada)",
-  reacted: (name, emoji) => `${name} reagiu :${emoji}:`,
+  reacted: (name, emoji) => `${name} reagiu ${emoji}`,
   deleted: (name) => `${name} apagou uma mensagem`,
   notRunning: (name) => `${name} não está rodando. Suas mensagens esperam até ele iniciar (pots service install ou pots start).`,
   talking: (name) => `Você está falando com ${name}. Para sair, aperte Ctrl+C.`,
   working: (name) => `${name} está trabalhando…`,
   couldNotWork: (name, error) => `${name} não conseguiu trabalhar: ${error}`,
+  brokenDefinition: (name, error) => `O bot.json de ${name} tem um erro, então ele segue com as últimas configurações válidas: ${error}`,
   asksForSecrets: (name, keys, file) => `${name} pede ${keys}. O que você digita não aparece. Vai só para ${file}, e ${name} não vê. Aperte Enter numa linha vazia para pular um.`,
   couldNotSave: (error) => `Não foi salvo: ${error}`,
+  answeredElsewhere: "Este pedido já foi respondido na página de conversa. Nada foi salvo aqui.",
+  secretsAnswered: (saved, skipped) => [saved && `${saved} — salvo`, skipped && `${skipped} — ignorado`].filter(Boolean).join("; "),
+  serviceFirst: (kind) => `Primeiro o Pots inicia o serviço em segundo plano (${kind}): ele serve a página de configuração e inicia de novo quando você entra no computador.`,
+  oldGateway: (version) => `O serviço do Pots que está rodando é mais antigo que este comando pots (${version}). Ele não tem a página de configuração.`,
+  serviceStarting: "O serviço do Pots está iniciando. Em alguns computadores isso leva um minuto.",
+  serviceDidNotStart: (seconds) => `o serviço do Pots não iniciou em ${seconds} segundos (pots service logs mostra por quê)`,
+  serviceDoesNotAnswer: (seconds) => `o serviço do Pots não respondeu em ${seconds} segundos (pots service logs mostra por quê)`,
+  gatewayGone: "o gateway do Pots que estava rodando parou (o log dele mostra por quê: pots service logs, ou o terminal onde ele rodava)",
+  restartOld: "o serviço do Pots que está rodando é mais antigo que este comando pots: rode pots service restart e depois pots init de novo",
+  noServicePage: "--no-service, e nenhum serviço do Pots roda para servi-la",
+  noServiceAfter: (reason) => `O serviço do Pots não pôde iniciar (${reason}), então o Pots não tenta de novo agora.`,
+  tunnelStarting: "Iniciando um Cloudflare Quick Tunnel para o link: isso leva até um minuto.",
+  tunnelSetupNote:
+    "Este link passa pelo túnel gratuito da Cloudflare, como muitos sites: a Cloudflare repassa o que é digitado na página, como uma chave, e, tecnicamente, pode ver. Se isso importa para você, aperte Ctrl+C e configure neste terminal: pots init --terminal.",
+  tunnelChatNote:
+    "Este link passa pelo túnel gratuito da Cloudflare, como muitos sites: a Cloudflare repassa o que é digitado na página, como uma chave que o bot pede, e, tecnicamente, pode ver. Se isso importa para você, responda a esses pedidos aqui com pots chat.",
+  lanNote: "Este link é HTTP simples na sua rede local: use só em uma rede em que você confia, como a de casa. O que é digitado na página, como uma chave de API, não é criptografado.",
+  pageLost: (reason) => `O pots init não consegue mais acompanhar a página de configuração (${reason}). A página continua; pots status mostra o bot quando ele for criado.`,
+  restartService: "Reiniciar agora (pots service restart) e abrir a página de configuração",
+  inTerminal: "Configurar aqui no terminal",
+  noPage: (reason) => `Sem página de configuração: ${ended(reason, ".")} A configuração continua aqui no terminal.`,
+  whereSetUp: "Onde você quer configurar o seu bot?",
+  inBrowser: "Em um navegador no celular ou em um computador (recomendado)",
+  onLan: "Em um navegador nesta rede: HTTP simples, só em uma rede em que você confia",
+  openingPage: "Abrindo a página de configuração no navegador.",
+  openingChat: "Abrindo a página de conversa no navegador.",
+  ifNotOpened: (url) => `Se ela não abriu, abra este endereço em um navegador neste computador. Não o compartilhe:\n  ${url}`,
+  browserFailed: (browser, reason) => `O navegador em BROWSER (${browser}) não iniciou: ${reason}`,
+  openOnDevice: "Abra este link no celular ou em outro computador. Ele vale por uma hora. Não o compartilhe:",
+  linkFailed: (error) => `O Pots não consegue fazer um link para outro dispositivo: ${error}`,
+  useLan: "Usar um link nesta rede (HTTP simples: só em uma rede em que você confia)?",
+  pageWaiting: "Esperando a configuração na página. Você pode fechar este terminal: a página não precisa dele.",
+  pageWaitingOpen: "Esperando a configuração na página. Deixe este terminal aberto e use outro para o comando abaixo.",
+  stopsAtLogout: (command) => `O Pots para quando você sai da sua conta neste computador, como ao fechar o SSH. Para ele continuar rodando, execute isto uma vez como administrador (root):\n  ${command}`,
+  staysOn: "Agora o Pots continua rodando quando você sai da sua conta. Você pode fechar este terminal: a página não precisa dele.",
+  pageMade: (name) => `${name} foi criado e está rodando. Ele fala com você na página; pots chat mostra a mesma conversa aqui.`,
+  pageEnded: "O link de configuração terminou. Para um novo, execute pots init de novo.",
+  chatOnDevice: "Abra este link no celular ou em outro computador. Não o compartilhe:",
+  waitingModel: (name, cause) => `${name} espera o modelo: ${cause} Ele tenta de novo sozinho; suas mensagens não se perdem.`,
+  modelHeld: (name, model, why) => `${name} não usa ${model} agora: ${why}`,
+  helpers: (name, count) => `${name} tem ${count} ajudante${count === 1 ? "" : "s"} trabalhando.`,
 };
 
 export const WORDS: Record<Language, Words> = { en, zh, pt };
 
-/** The words in the language of this computer. */
 export const words = (): Words => WORDS[language()];

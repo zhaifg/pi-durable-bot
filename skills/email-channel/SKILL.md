@@ -67,20 +67,21 @@ Put in `signature` who you are and for whom: the channel writes it under each em
 
 ## Sending
 
-- **To a conversation** (`email:#<id>`): an answer to all of its newest email: to its sender (or Reply-To), and to everyone else it was to and copied to, with "Re:" and the threading headers. A send to a message (`email:#<id>/<Message-ID>`) answers that email the same way.
-- **To a person** (`email:@<address>`): a new email and a new conversation. The first line of the text is the subject, the rest the body.
+- **To a person** (`email:@<address>`): `send` starts a new email and a new conversation. The first line of the text is the subject, the rest the body.
+- **An answer** names its own recipients: `call` with the channel's ID, the method `send`, `inReplyTo` and your own `to`/`cc`, such as `{"inReplyTo": "email:#…/…", "to": "colin@example.com", "cc": "bob@acme.com", "text": "…"}`. Read the email you answer to choose them. The result lists whom it went to.
+- `send` to a conversation or one of its messages is refused, also from `pots send`; scripts use `pots call email send`.
 - Your text is Markdown. The email has it as plain text and as HTML.
 - Email has no edits, reactions or typing sign.
 
-`call` with the channel's ID and the method `send` takes nodemailer's message fields, for an email you shape yourself, and logs it as yours:
+`call` `send` takes nodemailer's message fields, and logs the email as yours:
 - `to`, `cc`, `bcc`: addresses (`"Bob <bob@acme.com>"`, or person addresses of the channel); `subject`; `text` (Markdown) or `html`; `replyTo`; `headers`.
 - `attachments`: `[{ "path": "/full/path/report.pdf" }]`, or `{ "filename": "…", "content": "…" }`.
-- `inReplyTo`: a message address (or Message-ID). It makes the email an answer to that one, in its conversation; without `to`, to all of it. With `to`, it is a private answer: `{"inReplyTo": "email:#…/…", "to": "colin@example.com", "text": "…"}`.
+- `inReplyTo`: a message address (or Message-ID). It only threads the email into that conversation ("Re:" subject and threading headers); it names no one. For an email the log has no header of, give `subject` too.
 - `"signature": false` leaves out your signature.
 
 ## Reading
 
-- The wake gives the subject, To and Cc first, then the email's plain text part, as the sender wrote it. Its HTML part comes as a file, `email.html`, with the attachments: the HTML as mailparser decodes it (of a multipart/mixed email, its parts joined with `<br/>`, so it can start with one); read its source, or open it in a browser when you want its layout. An email with only an HTML part says so in its text. In an answer to an email you have, its quote of that email is left out. An automatic email (an auto-reply, a mailing list, a bounce) names the header that says so, and its sender is marked as a bot: do not answer an auto-reply.
+- The wake gives the subject, To and Cc first, then the email's plain text part, as the sender wrote it. Its HTML part comes as a file, `email.html`, with the attachments: the HTML as mailparser decodes it (of a multipart/mixed email, its parts joined with `<br/>`, so it can start with one); read its source, or open it in a browser when you want its layout. An email with only an HTML part says so in its text. An automatic email (an auto-reply, a mailing list, a bounce) names the header that says so, and its sender is marked as a bot: do not answer an auto-reply.
 - Attachments are saved for you as files, up to 10 MB each (a larger one is not saved). The log keeps each one's URL: `imaps://<server>/INBOX;UIDVALIDITY=…;UID=…#<n>` (the email by its UID; curl reads it with your user name and password, `curl --user "<user>:<password>" "imaps://<server>/INBOX;UIDVALIDITY=<v>;UID=<uid>"`, the URL without its `#<n>`, where `<user>` is `imap.user` when it is set, else your address; on another port, `imaps://<server>:<port>/…`, and with STARTTLS, `imap://<server>:<port>/…` with `--ssl-reqd`), or on AgentMail its API's `…/messages/<Message-ID>/raw#<n>`; `n` counts the email's attachments from 0, and is `html` for its HTML part (in UTF-8, after a byte order mark, so a browser reads it right also when it names another charset).
 - Your mailbox holds more than the wakes: on AgentMail its API (`GET /v0/inboxes/<address>/messages`), elsewhere IMAP, for example with curl.
 
@@ -88,5 +89,5 @@ Put in `signature` who you are and for whom: the channel writes it under each em
 
 - The provider's: AgentMail's free plan 100 emails a day, Gmail 500. An email over 40 MB is read only as far as its header, and has no files; providers take 20 to 25 MB.
 - Only INBOX is read: email a provider puts in Spam does not reach you. Ask the person to mark it "not spam".
-- If the computer stops between the SMTP server taking an email and Pots recording it, Pots looks for it in Sent when it starts again, and does not send it twice. That needs a server that keeps a copy of what you send in Sent, as Gmail and AgentMail do; elsewhere it can go twice. A `call("send")` is not looked for: when one was cut off, look in Sent before you send it again.
+- If the computer stops between the SMTP server taking an email and Pots recording it, Pots looks for it in Sent when it starts again, where Gmail and AgentMail keep a copy of what you send. When it is not there, Pots does not send it again; you decide. A `call("send")` is not looked for: when one was cut off, look in Sent before you send it again.
 - When the SMTP server refuses some recipients, the others get the email, and the log notes who did not (a `call` says so in its result).

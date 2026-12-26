@@ -6,20 +6,20 @@ import type { AddressInfo } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
 import { openDatabase } from "../src/agent/agent.ts";
+import { TerminalDm } from "../src/channels/terminal/dm.ts";
+import { createChannel as terminal, terminalDir } from "../src/channels/terminal/index.ts";
 import type { WakeTarget } from "../src/core/wake.ts";
 import { CONNECT_WAIT_MS } from "../src/gateway/channels.ts";
 import { Gateway } from "../src/gateway/gateway.ts";
 import type { ChannelSink } from "../src/core/channel.ts";
 import { FILES_DIR, MemoryChannel, SETTINGS } from "./support/core.ts";
-
-// The Gateway class as the bot uses it: promises in, promises out.
+import { WAIT_MS } from "./support/limits.ts";
 
 const target: WakeTarget = { name: "Coworker", isWorkingOn: () => false, deliver: async () => ({ submission: "submission" }), responsibilities: async () => "" };
 
 async function until(check: () => boolean): Promise<void> {
-  for (let tries = 0; !check(); tries++) {
-    if (tries > 200) throw new Error("timed out");
-    await sleep(25);
+  for (const end = Date.now() + WAIT_MS; !check(); await sleep(25)) {
+    if (Date.now() > end) throw new Error("timed out");
   }
 }
 
@@ -38,6 +38,35 @@ async function openGateway(file = ":memory:") {
 }
 
 describe("Gateway", () => {
+  it("wakes the bot once for each terminal message left before its first start and between starts", async () => {
+    const botDir = mkdtempSync(join(tmpdir(), "pots-terminal-"));
+    const dm = new TerminalDm(terminalDir(botDir), "alice");
+    try {
+      for (const text of ["before the first start", "while stopped"]) {
+        const heard: (string | undefined)[] = [];
+        dm.say(text);
+        const { sql, gateway, prints } = await openGateway(join(botDir, "bot.sqlite"));
+        try {
+          const channel = terminal({ id: "terminal", type: "terminal" }, { botDir, botName: target.name, log: () => {} });
+          const deliver: WakeTarget["deliver"] = async (wake) => {
+            heard.push(...wake.events.map((event) => event.text));
+            return { submission: wake.id };
+          };
+          await gateway.start({ ...target, deliver }, [channel]);
+          await until(() => prints.includes("channel connected"));
+          dm.say("online");
+          await until(() => heard.includes("online"));
+          expect(heard).toEqual([text, "online"]);
+        } finally {
+          await gateway.stop();
+          await sql.close();
+        }
+      }
+    } finally {
+      rmSync(botDir, { recursive: true, force: true });
+    }
+  });
+
   it("sends once per send ID and answers a repeat with the same message", async () => {
     const { sql, gateway } = await openGateway();
     const channel = new MemoryChannel();
@@ -53,7 +82,6 @@ describe("Gateway", () => {
   it("starts without a channel that is still connecting, and connects it in the background", async () => {
     const { sql, gateway, prints } = await openGateway();
     const channel = new MemoryChannel();
-    // A channel whose connect does not end, as when its connection is stuck, until the test lets it.
     const stuck = new MemoryChannel();
     let connect: (() => void) | undefined;
     Object.assign(stuck, { id: "stuck", start: () => new Promise<void>((resolve) => (connect = resolve)), owns: (address: string) => address.startsWith("stuck:") });
@@ -92,7 +120,6 @@ describe("Gateway", () => {
     }
     await gateway.removeChannel("mem");
     const before = stops;
-    // The start ends after the removal, as a slow Telegram start could: the adapter is stopped then.
     connect!();
     await until(() => stops > before);
     await gateway.stop();
@@ -102,7 +129,6 @@ describe("Gateway", () => {
   it("keeps the events a channel left from before a restart until it connects, then applies them", async () => {
     const { sql, gateway } = await openGateway();
     await sql.run("INSERT INTO gw_inbox (channel, event_id, received_at, raw) VALUES (?, ?, ?, ?)", "mem", "e1", Date.now(), JSON.stringify({ id: "e1", place: "general", text: "from before", person: "alice" }));
-    // Like the real adapters, this one translates only once started, and its start takes longer than connect waits.
     const channel = new MemoryChannel();
     let connect: (() => void) | undefined;
     let started = false;
@@ -124,7 +150,6 @@ describe("Gateway", () => {
       vi.useRealTimers();
     }
     const state = async () => (await sql.all<{ state: string }>("SELECT state FROM gw_inbox WHERE event_id = 'e1'"))[0]!.state;
-    // Before the fix it was applied while the channel could not translate it, and stayed an error.
     expect(await state()).toBe("new");
     connect!();
     let applied = false;
@@ -150,7 +175,6 @@ describe("Gateway", () => {
       expect(await first.gateway.forms.add("deploy", view)).toMatchObject({ replaced: true });
       expect(await first.gateway.forms.add("ask", modal)).toMatchObject({ replaced: false, form: { name: "ask", form: modal } });
       await expect(first.gateway.forms.add("bad name", view)).rejects.toThrow('bad form name "bad name"');
-      // The gateway keeps a form as it is: the adapter whose button opens it checks it.
       expect(await first.gateway.forms.add("blocks", { blocks: [] })).toMatchObject({ replaced: false });
       await expect(first.gateway.forms.add("list", [view])).rejects.toThrow("a form is a JSON object");
       await channel.sink!.formOpened("opening-1", opening);
@@ -210,11 +234,86 @@ describe("Gateway", () => {
     await gateway.start(target, [channel]);
     await expect(gateway.send("id-1", "mem:#general", "too long")).rejects.toThrow("at most 5 characters in a message; this one has 8");
     expect(await sql.all("SELECT * FROM gw_outbox")).toEqual([]);
-    // The same send ID with a shorter text goes out.
     expect(await gateway.send("id-1", "mem:#general", "short")).toMatchObject({ place: "mem:#general" });
     expect(channel.platform.map((m) => m.text)).toEqual(["short"]);
     await gateway.stop();
     await sql.close();
+  });
+
+  it("gives the channel Pots' own automatic line with the send, also the send again after it failed, and refuses one the channel would not send", async () => {
+    const { sql, gateway } = await openGateway();
+    const channel = new MemoryChannel();
+    channel.checkText = async (_to, _text, line) => (line?.answering === "mem:#general/bounce" ? "No automatic reply to a bounce." : undefined);
+    await gateway.start(target, [channel]);
+    const notice = { place: "mem:#general", text: "I am stuck", since: Date.now() };
+    await expect(gateway.postLine({ ...notice, sendId: "stuck:0:mem:#general", answering: "mem:#general/bounce" })).rejects.toThrow("No automatic reply to a bounce.");
+    expect(await sql.all("SELECT * FROM gw_outbox")).toEqual([]);
+    channel.failBeforeSend = true;
+    const line = { ...notice, sendId: "stuck:1:mem:#general", answering: "mem:#general/m1" };
+    await expect(gateway.postLine(line)).rejects.toThrow("the platform is down");
+    await expect(gateway.postLine({ ...line, sendId: "stuck:2:mem:#general" })).rejects.toThrow("the platform is down");
+    expect(await sql.all("SELECT send_id, state, answering FROM gw_outbox")).toEqual([{ send_id: line.sendId, state: "sending", answering: "mem:#general/m1" }]);
+    channel.failBeforeSend = false;
+    await gateway.postLine({ ...line, answering: undefined });
+    await gateway.send("plain", "mem:#general", "hello");
+    expect(channel.platform.map(({ text, answering }) => ({ text, answering }))).toEqual([{ text: "I am stuck", answering: "mem:#general/m1" }, { text: "hello", answering: undefined }]);
+    await gateway.stop();
+    await sql.close();
+  });
+
+  it("skips a late outage line after a thread reply, even while the inbox is still applying the reply", async () => {
+    const { sql, gateway } = await openGateway();
+    const channel = new MemoryChannel();
+    const apply = Promise.withResolvers<void>();
+    const translate = channel.translate.bind(channel);
+    channel.translate = async (raw) => {
+      await apply.promise;
+      return translate(raw);
+    };
+    await gateway.start(target, [channel]);
+    try {
+      const notice = { sendId: "ended:1:mem:#general", place: "mem:#general", text: "I stopped", since: Date.now() };
+      const reply = gateway.send("reply", "mem:#general/m1", "answer");
+      await Promise.all([reply, gateway.postLine(notice)]);
+      expect(await sql.all("SELECT * FROM gw_messages")).toEqual([]);
+      expect(await sql.all("SELECT send_id FROM gw_outbox")).toEqual([{ send_id: "reply" }]);
+      expect(channel.platform.map((row) => row.text)).toEqual(["answer"]);
+    } finally {
+      apply.resolve();
+      await gateway.stop();
+      await sql.close();
+    }
+  });
+
+  it("checks for a reply sent with call at the notice's turn, only in that place, and lets the next send through", async () => {
+    const { sql, gateway } = await openGateway();
+    const channel = new MemoryChannel();
+    const release = Promise.withResolvers<void>();
+    const logged = Promise.withResolvers<void>();
+    channel.checkText = async (_to, text) => {
+      if (text !== "first") return;
+      await release.promise;
+      return "not posted";
+    };
+    channel.call = async () => channel.sink!.receive("post", { id: "post", place: "general", text: "answer" });
+    await gateway.start({ ...target, ownMessage: () => logged.resolve() }, [channel]);
+    try {
+      const notice = { sendId: "ended:1:mem:#general", place: "mem:#general", text: "I stopped", since: Date.now() };
+      const first = expect(gateway.send("first", notice.place, "first")).rejects.toThrow("not posted");
+      const waiting = gateway.postLine(notice);
+      const next = gateway.send("next", notice.place, "next");
+      await gateway.call("mem", "post", {});
+      await logged.promise;
+      await gateway.postLine({ ...notice, sendId: "ended:1:mem:#random", place: "mem:#random" });
+      release.resolve();
+      await Promise.all([first, waiting, next]);
+      expect(channel.platform.map((row) => row.sendId)).toEqual(["ended:1:mem:#random", "next"]);
+      expect(await sql.get("SELECT 1 FROM gw_outbox WHERE send_id = ?", notice.sendId)).toBeUndefined();
+    } finally {
+      release.resolve();
+      await gateway.stop();
+      await sql.close();
+    }
   });
 
   it("can be stopped twice, and says so to calls after the stop", async () => {
@@ -257,7 +356,6 @@ describe("Gateway", () => {
     ]);
     expect(JSON.parse(wake.attributes)).toMatchObject({ reason: "mention", place: "mem:#general", submission: "submission-1" });
     expect(JSON.parse(trace.find((span) => span.name === "send")!.attributes)).toMatchObject({ send: "tool:1", result: "sent" });
-    // The wake links to the span that logged its event.
     const [link] = JSON.parse(wake.links) as { span_id: string }[];
     expect(spans.find((span) => span.span_id === link!.span_id)?.name).toBe("inbox.apply");
     expect(trace.every((span) => span.status === "ok")).toBe(true);
@@ -330,7 +428,6 @@ describe("Gateway", () => {
       const exported = received.flatMap((batch) => batch.spans);
       expect(received[0]?.resource).toMatchObject({ "service.name": "pots", "pots.bot": "coworker" });
       const stored = await sql.all<{ name: string; trace_id: string; span_id: string; parent_id: string | null }>("SELECT name, trace_id, span_id, parent_id FROM gw_spans");
-      // The same spans, with the same IDs and parents, in both places.
       const key = (name: string, traceId: string, spanId: string, parent: string | null | undefined) => `${name} ${traceId} ${spanId} ${parent || "-"}`;
       expect(new Set(exported.map((span) => key(span.name, span.traceId, span.spanId, span.parentSpanId)))).toEqual(
         new Set(stored.map((span) => key(span.name, span.trace_id, span.span_id, span.parent_id))),

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
-import { appendFile, readFile, stat } from "node:fs/promises";
+import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync } from "node:fs";
+import { appendFile, open, readFile, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type {
   Address,
@@ -15,24 +15,9 @@ import type {
   SentMessage,
   WorkingSign,
 } from "../../core/channel.ts";
+import { beforePost } from "../../core/channel.ts";
 import { expandHome } from "../../core/env-file.ts";
 
-/**
- * A channel that connects to no real platform. The "platform" is one append-only file, `platform.jsonl`, in a
- * directory: people (tests) append records, the adapter reads them as events, and what the bot sends is appended too.
- * It exists to show that adding a channel only adds an adapter.
- *
- * Records: { id, type, at, place, person, ... } with type
- *   message (text, thread?, send_id?, files?), edit (message, text), delete (message),
- *   reaction_added / reaction_removed (message, emoji), join, leave.
- * Places are plain names. A name starting with "dm-" is a one-to-one DM, "group-" a group chat, others are channels.
- * Addresses: <id>:#<place>, <id>:#<place>/<message id>, <id>:@<person>.
- * files: [{ name, type, url }], where url is a file path, relative to the directory; fetchFile reads it.
- * The bot's typing goes to `working.jsonl` in the same directory, { type: "show" | "stop", to, at }, shown again every
- * `workingEvery` ms (by default 1000). While a file `refuse-working` is there, the platform refuses to show it.
- * `slowPosts` ({ <text>: ms }) makes the platform take that long to post a message with that text, as a real platform
- * sometimes takes longer for one post than for the next.
- */
 function platformDir(config: ChannelConfig): string {
   if (typeof config.dir !== "string") throw new Error(`channel ${config.id}: "dir" must name the test platform directory`);
   return expandHome(config.dir);
@@ -42,10 +27,10 @@ export function validateChannel(config: ChannelConfig): void {
   platformDir(config);
 }
 
-export function createChannel(config: ChannelConfig, env: ChannelEnv): ChannelAdapter {
+export function createChannel(config: ChannelConfig, env: ChannelEnv, { readOnFirstStart = false } = {}): ChannelAdapter {
   const every = typeof config.workingEvery === "number" ? config.workingEvery : 1_000;
   const slow = typeof config.slowPosts === "object" && config.slowPosts !== null ? (config.slowPosts as Record<string, number>) : {};
-  return new TestChannel(config.id, platformDir(config), typeof config.me === "string" ? config.me : "bot", env, every, slow);
+  return new TestChannel(config.id, platformDir(config), typeof config.me === "string" ? config.me : "bot", env, every, slow, readOnFirstStart);
 }
 
 interface PlatformRecord {
@@ -71,14 +56,16 @@ class TestChannel implements ChannelAdapter {
   readonly #me: string;
   readonly #env: ChannelEnv;
   readonly #slow: Record<string, number>;
+  readonly #readOnFirstStart: boolean;
   #offset = 0;
   #timer?: NodeJS.Timeout;
   #reading: Promise<void> = Promise.resolve();
   #sink?: ChannelSink;
   readonly working: WorkingSign;
 
-  constructor(id: string, dir: string, me: string, env: ChannelEnv, every: number, slow: Record<string, number>) {
+  constructor(id: string, dir: string, me: string, env: ChannelEnv, every: number, slow: Record<string, number>, readOnFirstStart: boolean) {
     this.id = id;
+    this.#readOnFirstStart = readOnFirstStart;
     this.#slow = slow;
     const record = async (type: string, to: Address) => {
       if (existsSync(join(dir, "refuse-working"))) throw new Error("the test platform refuses typing");
@@ -96,23 +83,15 @@ class TestChannel implements ChannelAdapter {
     return { address: `${this.id}:@${this.#me}`, name: this.#env.botName };
   }
 
-  /**
-   * Read the platform from its start, so what came while the gateway was down is filled in; the inbox drops what it
-   * already has. On a bot's first start there was no "while down": it starts at the end, as the Slack adapter does.
-   */
   async start(sink: ChannelSink): Promise<void> {
     this.#sink = sink;
-    this.#offset = sink.lastAlive() === undefined && existsSync(this.#file) ? (await stat(this.#file)).size : 0;
+    this.#offset = !this.#readOnFirstStart && sink.firstStart && existsSync(this.#file) ? (await stat(this.#file)).size : 0;
     const poll = () => {
       this.#reading = this.#reading.then(() => this.#read(sink)).catch((error) => sink.log("read failed", { error: String(error) }));
     };
     poll();
     await this.#reading;
     this.#timer = setInterval(poll, POLL_MS);
-  }
-
-  async backfill(): Promise<void> {
-    // start() reads the whole platform file; nothing else is missed.
   }
 
   async stop(): Promise<void> {
@@ -127,12 +106,19 @@ class TestChannel implements ChannelAdapter {
     const text = (await readFile(this.#file)).subarray(this.#offset, size).toString("utf8");
     const end = text.lastIndexOf("\n");
     if (end < 0) return;
+    let at = this.#offset;
     for (const line of text.slice(0, end).split("\n")) {
-      if (!line.trim()) continue;
-      const record = JSON.parse(line) as PlatformRecord;
-      await sink.receive(record.id, record);
+      const lineAt = at;
+      at += Buffer.byteLength(line) + 1;
+      if (!line.trim()) {
+        this.#offset = at;
+        continue;
+      }
+      const record = parseRecord(line);
+      if (!record) sink.log("a line of platform.jsonl is not a record; skipped", { file: this.#file, offset: lineAt, bytes: Buffer.byteLength(line) });
+      else await sink.receive(record.id, record);
+      this.#offset = at;
     }
-    this.#offset += Buffer.byteLength(text.slice(0, end + 1));
   }
 
   owns(address: Address): boolean {
@@ -198,12 +184,12 @@ class TestChannel implements ChannelAdapter {
     return (await readFile(this.#file, "utf8"))
       .split("\n")
       .filter((line) => line.trim())
-      .map((line) => JSON.parse(line) as PlatformRecord);
+      .flatMap((line) => parseRecord(line) ?? []);
   }
 
   async #append(record: Omit<PlatformRecord, "id" | "at" | "person"> & { id?: string }): Promise<PlatformRecord> {
     const full: PlatformRecord = { id: `${record.type === "message" ? "m" : "e"}-${randomUUID()}`, at: Date.now(), person: this.#me, ...record } as PlatformRecord;
-    await appendFile(this.#file, `${JSON.stringify(full)}\n`);
+    await appendRecord(this.#file, full);
     return full;
   }
 
@@ -216,7 +202,7 @@ class TestChannel implements ChannelAdapter {
   }
 
   async send(to: Address, text: string, sendId: string): Promise<SentMessage> {
-    const { place, thread } = await this.#target(to);
+    const { place, thread } = await beforePost(() => this.#target(to));
     await this.#sink?.sending(this.#place(place).address);
     const slow = this.#slow[text];
     if (slow) await new Promise((resolve) => setTimeout(resolve, slow));
@@ -240,10 +226,8 @@ class TestChannel implements ChannelAdapter {
     return readFile(resolve(this.#dir, file.url ?? ""));
   }
 
-  /** Platform methods: post { to, text } (a message of the bot's, not through send), edit { message, text }, delete { message }, records {}. */
   async call(method: string, params: Record<string, unknown>): Promise<unknown> {
     if (method === "records") return this.#records();
-    // A message the bot posts without send, as a platform's own method for a photo or a card does.
     if (method === "post") {
       const { place, thread } = await this.#target(String(params.to ?? ""));
       await this.#sink?.sending(this.#place(place).address);
@@ -257,7 +241,49 @@ class TestChannel implements ChannelAdapter {
   }
 }
 
-/** For tests: the platform file of a test channel directory. */
+function parseRecord(line: string): PlatformRecord | undefined {
+  try {
+    const record = JSON.parse(line) as PlatformRecord;
+    return record && typeof record === "object" && typeof record.id === "string" ? record : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function lineStart(file: string): Promise<string> {
+  const handle = await open(file, "r").catch(() => undefined);
+  if (!handle) return "";
+  try {
+    const { size } = await handle.stat();
+    if (size === 0) return "";
+    const last = Buffer.alloc(1);
+    await handle.read(last, 0, 1, size - 1);
+    return last[0] === 0x0a ? "" : "\n";
+  } finally {
+    await handle.close();
+  }
+}
+
+export async function appendRecord(file: string, record: object): Promise<void> {
+  await appendFile(file, `${await lineStart(file)}${JSON.stringify(record)}\n`);
+}
+
+export function appendRecordSync(file: string, record: object): void {
+  let start = "";
+  try {
+    const fd = openSync(file, "r");
+    try {
+      const { size } = fstatSync(fd);
+      const last = Buffer.alloc(1);
+      if (size > 0 && readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a) start = "\n";
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+  }
+  appendFileSync(file, `${start}${JSON.stringify(record)}\n`);
+}
+
 export function platformFile(dir: string): string {
   return join(expandHome(dir), "platform.jsonl");
 }

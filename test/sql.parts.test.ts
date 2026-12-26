@@ -8,9 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { expect, it } from "vitest";
 import { openDatabase } from "../src/agent/agent.ts";
 import { BotPages } from "../src/pages/store.ts";
-
-// The columns a table of an earlier version gets, with two processes that open the same file at once, as the gateway
-// and a command can: here both open a bot's pages, whose tables lack the columns added since.
+import { recordWakes } from "./support/wakes.ts";
 
 const SCRIPT = fileURLToPath(new URL("./support/open-pages.ts", import.meta.url));
 
@@ -18,15 +16,13 @@ it("adds a missing column once when two processes open the same file at once", {
   const dir = mkdtempSync(join(tmpdir(), "pots-sql-"));
   try {
     const file = join(dir, "bot.sqlite");
-    // The pages' tables as an earlier version left them: without folder and claim.
     const sql = await openDatabase(file);
-    await BotPages.open({ id: "bot", dir, sql, secretsDir: join(dir, "secrets"), name: () => "Coworker", wake: async () => {}, print: () => {} });
+    await BotPages.open({ id: "bot", dir, sql, secretsDir: join(dir, "secrets"), name: () => "Coworker", wakes: recordWakes([]), print: () => {} });
     await sql.close();
     const db = new DatabaseSync(file);
     db.exec("ALTER TABLE bot_page_links DROP COLUMN folder; ALTER TABLE bot_secret_links DROP COLUMN claim");
     const columns = () => ["bot_page_links", "bot_secret_links"].flatMap((table) => db.prepare(`PRAGMA table_info(${table})`).all().map((column) => column.name));
     expect(columns()).not.toContain("folder");
-    // This process holds the write lock while both check the columns, so both find them missing.
     db.exec("BEGIN IMMEDIATE");
     const outputs = [0, 1].map(() => {
       const child = spawn(process.execPath, [SCRIPT, dir], { stdio: ["ignore", "pipe", "inherit"] });
@@ -41,6 +37,19 @@ it("adds a missing column once when two processes open the same file at once", {
     expect(outputs.map((output) => output.text)).toEqual(["opened\ndone\n", "opened\ndone\n"]);
     expect(columns().filter((name) => name === "folder" || name === "claim")).toEqual(["folder", "claim"]);
     db.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("keeps what it wrote when the power goes: SQLite waits for the disk at each commit, on macOS for the drive's own cache too", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pots-sql-"));
+  try {
+    const sql = await openDatabase(join(dir, "bot.sqlite"));
+    const FULL = 2;
+    expect(await sql.get("PRAGMA synchronous")).toEqual({ synchronous: FULL });
+    expect(await sql.get("PRAGMA fullfsync")).toEqual({ fullfsync: 1 });
+    await sql.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

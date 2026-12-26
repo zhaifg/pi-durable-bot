@@ -1,9 +1,12 @@
 ------------------------------- MODULE Inbox -------------------------------
 (***************************************************************************)
-(* The inbox and the waker of src/gateway: an event is on disk before the  *)
-(* adapter acknowledges it, is logged once, and is decided in the end,     *)
-(* also when the process dies at any point and the platform delivers      *)
-(* events again.                                                           *)
+(* The inbox and the waker, src/gateway/inbox.ts and                       *)
+(* src/gateway/waker.ts: an event is on disk before the adapter            *)
+(* acknowledges it, is logged once, and is decided in the end, also when   *)
+(* the process dies at any point and the platform delivers events again.   *)
+(*                                                                         *)
+(* A wake stays on disk if the bot cannot take it in six tries. Other      *)
+(* wakes can go ahead. The gateway tries it again at its next start.       *)
 (*                                                                         *)
 (* All events are in one place. When the waker decides is in Debounce.tla; *)
 (* here it may decide on its batch at any time, with any reason (the      *)
@@ -11,16 +14,22 @@
 (* change between two runs).                                               *)
 (*                                                                         *)
 (* Before it records a wake, the waker reads the events' text and waits    *)
-(* for their files (src/gateway/files.ts). That is in memory and ends at   *)
-(* most 10 seconds after the waker has its reason, so here it is part of   *)
-(* the time between Flush and RecordWake. The code decides the groups of a *)
-(* place one after the other; the model lets them overlap, which includes  *)
-(* that order.                                                             *)
+(* for their files (src/gateway/files.ts); before it asks the judge, for   *)
+(* the images the judge may see, all at once, and then reads the log.      *)
+(* Each wait is in memory and ends at most 10 seconds after it starts,     *)
+(* whatever a download does (fails, stalls, is stopped); what did not      *)
+(* come is left out, and what a file came to is kept for the wake. So      *)
+(* here it is part of the time between Flush and RecordWake. The code      *)
+(* decides the groups of a place one after the other; the model lets them  *)
+(* overlap, which includes that order.                                     *)
 (*                                                                         *)
 (* Some events the log decides as it writes them, with no wake (LogOnly): *)
-(* the bot's own, deletes, a click that opened a form, and the unlisted    *)
-(* ones, whose person, place and thread are not in their channel's        *)
-(* wakeFrom; an edit or another change to a message the log keeps is      *)
+(* the bot's own, deletes, a click that opened a form, receipts of the     *)
+(* bot's messages, changes in the platform's own records, what was past    *)
+(* when it came (a reaction the person has changed since, or what was said *)
+(* before in the thread of a new message), and the unlisted ones, whose    *)
+(* person, place and thread are not in their channel's wakeFrom; an edit   *)
+(* or another change to a message the log keeps is                         *)
 (* judged by the list as it is then, as a new message is. Of an unlisted  *)
 (* event the log keeps no text, and the inbox row loses its raw data in   *)
 (* the same transaction (Unlisted). So does the inbox row of an event     *)
@@ -28,10 +37,20 @@
 (* as the one a reply answers (Quoting); the log keeps that data with the *)
 (* copy cut, and the event goes on as any other.                          *)
 (*                                                                         *)
+(* A set of presses on the single-use buttons of one message (Once).      *)
+(* Only a listed press counts. Store marks all but the first of those as  *)
+(* later presses in the inbox.                                            *)
+(* Apply logs them but does not pass them to the waker, also on replay.   *)
+(*                                                                         *)
 (* Not modelled: what an event says. Apply writes every event; the log     *)
 (* code (src/gateway/log.ts) also drops a message it already has and an    *)
 (* edit older than the edit it has (edited_at), marking the inbox row      *)
-(* done without a wake. The model does not check that ordering.            *)
+(* done without a wake. A past message whose own event comes after all     *)
+(* is the exception: its row in gw_events becomes undecided, and it goes   *)
+(* on as a new one. The model does not check that ordering. Nor the        *)
+(* rows of the kind connection, which src/gateway/connections.ts writes to *)
+(* gw_events itself, decided (wake is log): they never pass the inbox or   *)
+(* the waker. What a channel missed is in Gap.tla.                         *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -40,11 +59,12 @@ CONSTANTS
     Reasons,     \* wake reasons the waker may give
     MaxRepeats,  \* how often the platform may deliver an acknowledged event again (backfill, retries)
     MaxCrashes,
+    Once,        \* presses on the single-use buttons of one message
     LogOnly,     \* events the log decides as it writes them, with no wake
     Unlisted,    \* of those, the ones whose text the log keeps no copy of
     Quoting      \* events whose platform data holds a copy of an unlisted person's message
 
-ASSUME Unlisted \subseteq LogOnly /\ LogOnly \subseteq Events /\ Quoting \subseteq Events
+ASSUME Once \subseteq Events /\ Unlisted \subseteq LogOnly /\ LogOnly \subseteq Events /\ Quoting \subseteq Events
 
 VARIABLES
     \* The platform and the adapter
@@ -60,7 +80,7 @@ VARIABLES
     decided,     \* events whose gw_events.wake is set
     pending,     \* gw_pending_wakes: wakes decided, not yet known to be delivered, as [id, events]
     text,        \* events whose platform data is on disk whole: gw_inbox.raw, and the log's rows
-    wakes,       \* wake IDs the agent got; pi-durable keeps one submission per ID
+    wakes,       \* wake IDs src/agent/agent.ts submitted to pi-durable, once per ID
     woken,       \* in how many different wakes each event reached the agent
     \* In memory: lost in a crash
     queue,       \* inbox events waiting to be applied, in order
@@ -88,6 +108,10 @@ Init ==
     /\ batch = {}
     /\ deciding = {}
     /\ crashes = 0
+
+\* gw_inbox.later_press: set by Store on insertion and never changed. The sequence of stored events only grows.
+Eligible == Once \ Unlisted
+Later == {received[i] : i \in {j \in 1..Len(received) : received[j] \in Eligible /\ \E k \in 1..(j-1) : received[k] \in Eligible}}
 
 \* The adapter gets an event and calls sink.receive. The platform retries until the event is acknowledged, and may
 \* deliver it again later.
@@ -129,7 +153,7 @@ Apply ==
         /\ row' = [row EXCEPT ![e] = nextRow]
         /\ nextRow' = nextRow + 1
         /\ text' = IF e \in Unlisted \cup Quoting THEN text \ {e} ELSE text
-        /\ IF e \in LogOnly
+        /\ IF e \in LogOnly \cup Later
               THEN /\ decided' = decided \cup {e}
                    /\ UNCHANGED batch
               ELSE /\ batch' = batch \cup {e}
@@ -137,9 +161,9 @@ Apply ==
     /\ queue' = Tail(queue)
     /\ UNCHANGED <<acked, repeats, receiving, received, pending, wakes, woken, deciding, crashes>>
 
-\* The waker's timer fires: the whole batch is decided, with a reason. Reading its text and waiting for its files come
-\* before RecordWake and change nothing the model tracks (saved files are not in it); a crash in that time leaves the
-\* events undecided.
+\* The waker's timer fires: the whole batch is decided, with a reason. Reading its text, waiting for the images the judge
+\* may see, asking the judge and waiting for its files come before RecordWake and change nothing the model tracks (saved
+\* files are not in it); a crash in that time leaves the events undecided.
 Flush ==
     /\ batch # {}
     /\ \E r \in Reasons : deciding' = deciding \cup {[events |-> batch, reason |-> r, id |-> <<>>, step |-> "record"]}
@@ -155,8 +179,23 @@ RecordWake(d) ==
     /\ d.step = "record"
     /\ decided' = decided \cup d.events
     /\ pending' = pending \cup {[id |-> WakeId(d), events |-> d.events]}
-    /\ deciding' = (deciding \ {d}) \cup {[d EXCEPT !.id = WakeId(d), !.step = "deliver"]}
+    /\ deciding' = (deciding \ {d}) \cup {[d EXCEPT !.id = WakeId(d), !.step = "try"]}
     /\ UNCHANGED <<acked, repeats, receiving, inbox, received, logged, row, nextRow, text, wakes, woken, queue, batch, crashes>>
+
+\* handOver makes one attempt and up to five retries. Collapse the unsuccessful attempts before
+\* acceptance into one choice. Either the bot can take the wake on one of the tries, or they run out.
+CanTake(d) ==
+    /\ d \in deciding
+    /\ d.step = "try"
+    /\ deciding' = (deciding \ {d}) \cup {[d EXCEPT !.step = "deliver"]}
+    /\ UNCHANGED <<acked, repeats, receiving, inbox, received, logged, row, nextRow, decided, pending, text, wakes, woken, queue, batch, crashes>>
+
+\* No more tries for this ID until redeliver at startup. Only the in-memory work ends.
+PauseDelivery(d) ==
+    /\ d \in deciding
+    /\ d.step = "try"
+    /\ deciding' = deciding \ {d}
+    /\ UNCHANGED <<acked, repeats, receiving, inbox, received, logged, row, nextRow, decided, pending, text, wakes, woken, queue, batch, crashes>>
 
 \* target.deliver: the agent gets the wake. The same wake ID is one submission.
 DeliverWake(d) ==
@@ -169,16 +208,15 @@ DeliverWake(d) ==
     /\ deciding' = (deciding \ {d}) \cup {[d EXCEPT !.step = "forget"]}
     /\ UNCHANGED <<acked, repeats, receiving, inbox, received, logged, row, nextRow, decided, pending, text, queue, batch, crashes>>
 
-\* target.deliver fails after the agent got the wake (a failure before it changes nothing here). The waker tries again
-\* with the same ID (DeliverWake), and the place's next group waits. When its tries run out or the gateway stops, the
-\* wake waits in pending for the next start, as after a crash (CrashAndRestart).
+\* The bot took the wake but the call failed. Try the same ID again, or pause if no try succeeds.
 DeliverFails(d) ==
     /\ d \in deciding
     /\ d.step = "deliver"
     /\ d.id \notin wakes
     /\ wakes' = wakes \cup {d.id}
     /\ woken' = [e \in Events |-> IF e \in d.events THEN woken[e] + 1 ELSE woken[e]]
-    /\ UNCHANGED <<acked, repeats, receiving, inbox, received, logged, row, nextRow, decided, pending, text, queue, batch, deciding, crashes>>
+    /\ deciding' = (deciding \ {d}) \cup {[d EXCEPT !.step = "try"]}
+    /\ UNCHANGED <<acked, repeats, receiving, inbox, received, logged, row, nextRow, decided, pending, text, queue, batch, crashes>>
 
 \* log.wakeDelivered: the bot has it.
 ForgetWake(d) ==
@@ -188,22 +226,25 @@ ForgetWake(d) ==
     /\ deciding' = deciding \ {d}
     /\ UNCHANGED <<acked, repeats, receiving, inbox, received, logged, row, nextRow, decided, text, wakes, woken, queue, batch, crashes>>
 
-\* The process dies between any two steps. Gateway.start: the pending wakes are delivered again with their IDs, the
-\* undecided events go to the waker, then the inbox events that were not applied are queued again, in order.
+\* The process dies between any two steps. At start (src/gateway/gateway.ts) the pending wakes are delivered again
+\* with their IDs, the undecided events go to the waker, then the inbox events that were not applied are queued again,
+\* in order.
 CrashAndRestart ==
     /\ crashes < MaxCrashes
     /\ crashes' = crashes + 1
     /\ receiving' = [e \in Events |-> "no"]
     /\ batch' = {e \in Events : row[e] > 0 /\ e \notin decided}
     /\ queue' = SelectSeq(received, LAMBDA e : inbox[e] = "new")
-    /\ deciding' = {[events |-> p.events, reason |-> "again", id |-> p.id, step |-> "deliver"] : p \in pending}
+    /\ deciding' = {[events |-> p.events, reason |-> "again", id |-> p.id, step |-> "try"] : p \in pending}
     /\ UNCHANGED <<acked, repeats, inbox, received, logged, row, nextRow, decided, pending, text, wakes, woken>>
+
+Progress(d) == RecordWake(d) \/ CanTake(d) \/ PauseDelivery(d) \/ DeliverWake(d) \/ ForgetWake(d)
 
 Next ==
     \/ \E e \in Events : Deliver(e) \/ Store(e) \/ Ack(e)
     \/ Apply
     \/ Flush
-    \/ \E d \in deciding : RecordWake(d) \/ DeliverWake(d) \/ DeliverFails(d) \/ ForgetWake(d)
+    \/ \E d \in deciding : Progress(d) \/ DeliverFails(d)
     \/ CrashAndRestart
 
 \* The platform keeps delivering an event until it is acknowledged, and the gateway keeps working.
@@ -212,7 +253,7 @@ Fairness ==
     /\ \A e \in Events : WF_vars(Store(e)) /\ WF_vars(Ack(e))
     /\ WF_vars(Apply)
     /\ WF_vars(Flush)
-    /\ WF_vars(\E d \in deciding : RecordWake(d) \/ DeliverWake(d) \/ ForgetWake(d))
+    /\ WF_vars(\E d \in deciding : Progress(d))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
@@ -240,16 +281,29 @@ DecidedAreLogged == \A e \in decided : row[e] > 0
 WokenOnce == \A e \in Events : woken[e] <= 1
 
 \* An event the log decides as it writes it never reaches the agent.
-LogOnlyNotWoken == \A e \in LogOnly : woken[e] = 0
+LogOnlyNotWoken == \A e \in LogOnly \cup Later : woken[e] = 0
 
 \* Once an unlisted event is decided, no text of it is on disk: not even for a moment in the inbox row, also when the
 \* process dies at any point. Nor, once logged, the whole data of an event that holds a copy of an unlisted person's
 \* message.
 UnlistedLeaveNoText == \A e \in Unlisted \cup Quoting : inbox[e] = "done" => e \notin text
 
-\* Nothing acknowledged is lost: every acknowledged event is decided in the end, and reaches the agent unless the log
-\* decided it as it wrote it. In the code, one the judge said no to is decided without a wake too. An event the adapter
-\* could not translate (gw_inbox state 'error') is not modelled: the gateway tries it again at its next start.
-NothingLost == \A e \in Events : (e \in acked) ~> (e \in decided /\ (woken[e] = 1 \/ e \in LogOnly))
+\* An undelivered decision must still be on disk, including while delivery is paused.
+KeptUntilTaken ==
+    \A e \in decided \ (LogOnly \cup Later) : woken[e] = 0 => \E p \in pending : e \in p.events
+
+\* At every restart each pending wake is tried again with the same ID and events.
+RetryOnRestart ==
+    [][crashes' > crashes => \A p \in pending :
+        \E d \in deciding' : d.id = p.id /\ d.events = p.events /\ d.step = "try"]_vars
+
+Paused(e) ==
+    \E p \in pending : e \in p.events /\ ~(\E d \in deciding : d.id = p.id)
+
+\* Every acknowledged event is decided. A wake must reach the bot unless its tries run out.
+\* Restart puts every pending ID back in deciding, so the obligation holds again. No restart
+\* is assumed. As before, the model omits a judge's no and inbox translation errors.
+NothingLost ==
+    \A e \in Events : (e \in acked) ~> (e \in decided /\ (woken[e] = 1 \/ e \in LogOnly \cup Later \/ Paused(e)))
 
 =============================================================================

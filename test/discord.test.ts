@@ -1,14 +1,14 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { DiscordChannel } from "../src/channels/discord/index.ts";
-import type { ChannelSink, Happening } from "../src/core/channel.ts";
+import { type ChannelSink, type ConnectionChange, type Happening, NotSent } from "../src/core/channel.ts";
 import { FakeDiscord, Reply } from "./support/discord.ts";
-
-// The Discord adapter against a fake Discord on this computer: its REST API and its gateway WebSocket. The packets are
-// shaped as Discord's docs show them.
+import { trackPresses } from "./support/buttons.ts";
+import { WAIT_MS } from "./support/limits.ts";
+import { missedSince } from "./support/missed.ts";
 
 const BOT = { id: "100", username: "pots", global_name: "Pots", discriminator: "0", avatar: null, bot: true };
 const ALICE = { id: "200", username: "alice", global_name: "Alice", discriminator: "0", avatar: null };
@@ -38,7 +38,6 @@ const thread = (id: string, parent: string, name: string, type = 11) => ({
   member_count: 1,
 });
 
-/** Server "Lab": #general (20), a forum (21), and the bot's own role "Pots" (30). */
 const GUILD = {
   id: "10",
   name: "Lab",
@@ -86,40 +85,44 @@ function message(fields: Record<string, unknown>) {
   };
 }
 
-/** A sink like the gateway's: it drops a known event ID, and keeps raws as JSON, as the inbox does. */
-/** fail: the receive of this event ID fails while it returns true. */
-/** sending: told when the adapter is about to post in a place. */
 function memorySink(
-  options: { lastAlive?: number; newest?: Record<string, string>; places?: string[]; fail?: (id: string) => boolean; forms?: Record<string, Record<string, unknown>>; sending?: (place: string) => void } = {},
+  options: {
+    places?: string[];
+    fail?: (id: string) => boolean;
+    forms?: Record<string, Record<string, unknown>>;
+    sending?: (place: string) => void;
+    log?: Map<string, unknown>;
+  } = {},
 ) {
   const events: { id: string; raw: any }[] = [];
   const logs: string[] = [];
+  const changes: ConnectionChange[] = [];
   const forms = new Map(Object.entries(options.forms ?? {}));
   const sink: ChannelSink = {
     receive: async (id, raw) => {
       if (options.fail?.(id)) throw new Error("database is locked");
       if (!events.some((event) => event.id === id)) events.push({ id, raw: JSON.parse(JSON.stringify(raw)) });
     },
-    newestMessage: async (place) => options.newest?.[place],
-    logged: async () => [],
+    store: (id, raw) => sink.receive(id, raw) as Promise<void>,
+    connection: (change) => void changes.push(change),
+    firstStart: true,
+    logged: async (message) => (options.log?.has(message) ? [options.log.get(message)] : []),
     sending: async (place) => options.sending?.(place),
     threads: async () => [],
     places: async () => options.places ?? [],
-    lastAlive: () => options.lastAlive,
     form: async (name) => structuredClone(forms.get(name)),
     formOpened: async () => {},
     formOpening: async () => undefined,
     log: (text, data) => logs.push(`${text} ${JSON.stringify(data ?? {})}`),
   };
-  return { sink, events, logs, forms };
+  return { sink, events, logs, forms, changes };
 }
 
 const DISCORD_EPOCH = 1420070400000n;
 const snowflake = (ms: number) => String((BigInt(ms) - DISCORD_EPOCH) << 22n);
-const timeOf = (id: string) => Number((BigInt(id) >> 22n) + DISCORD_EPOCH);
 
-async function until(check: () => boolean, ms = 5000): Promise<void> {
-  for (const end = Date.now() + ms; !check(); await sleep(10)) {
+async function until(check: () => boolean): Promise<void> {
+  for (const end = Date.now() + WAIT_MS; !check(); await sleep(10)) {
     if (Date.now() > end) throw new Error("timed out");
   }
 }
@@ -131,8 +134,6 @@ afterEach(async () => {
   cleanup = [];
 });
 
-/** A started adapter on a fake Discord with the server Lab, and the sink it stores into. */
-/** token: the bot token as the env file has it. */
 async function connect(options: Parameters<typeof memorySink>[0] & { token?: string } = {}) {
   const fake = await FakeDiscord.start();
   const dir = mkdtempSync(join(tmpdir(), "pots-discord-"));
@@ -149,13 +150,11 @@ async function connect(options: Parameters<typeof memorySink>[0] & { token?: str
   fake.route("POST", "/channels/(\\d+)/messages", (request, match) =>
     message({ id: String(++posted), channel_id: match[1], author: BOT, content: request.body.content, nonce: request.body.nonce, channel_type: undefined, guild_id: undefined }),
   );
-  const { sink, events, logs } = memorySink(options);
+  const log = options.log ?? new Map<string, unknown>();
+  const { sink, events, logs, changes } = memorySink({ ...options, log });
   await channel.start(sink);
-  // Discord answers a channel the guild has, even before its GUILD_CREATE was processed here: a typing sign or a send
-  // that starts first looks it up, and the 404 this fake would otherwise answer failed a CI job (issue #120).
   const known = new Map([...GUILD.channels, ...GUILD.threads].map((channel) => [channel.id, { ...channel, guild_id: GUILD.id }]));
   fake.route("GET", "/channels/(\\d+)", (_request, match) => known.get(match[1]!) ?? new Reply(404, { message: "Unknown Channel", code: 10003 }));
-  /** Send gateway dispatches and wait until the adapter stored `stored` more events. */
   const gateway = async (packets: [string, unknown][], stored = packets.length) => {
     const before = events.length;
     for (const [t, d] of packets) fake.dispatch(t, d);
@@ -163,13 +162,20 @@ async function connect(options: Parameters<typeof memorySink>[0] & { token?: str
     return events.slice(before);
   };
   const translate = async (raw: unknown): Promise<Happening[]> => channel.translate(raw);
-  return { fake, channel, sink, events, logs, gateway, translate, dir };
+  const logInOrder = async (raws: unknown[]): Promise<Happening[]> => {
+    const happenings: Happening[] = [];
+    for (const raw of raws) {
+      const [happening] = await translate(raw);
+      if (happening?.message && ["message", "edit", "update"].includes(happening.kind)) log.set(happening.message, happening.raw);
+      happenings.push(happening!);
+    }
+    return happenings;
+  };
+  return { fake, channel, sink, events, logs, changes, gateway, translate, logInOrder, dir };
 }
 
-/** An interaction's token: it rides in the callback's URL, and must not reach an error the bot sees. */
 const INTERACTION_TOKEN = "aW50ZXJhY3Rpb24tdG9rZW4tdGhhdC1tdXN0LW5vdC1sZWFr";
 
-/** An interaction in #general by Alice, as Discord sends it. */
 function interaction(id: string, type: number) {
   return {
     id,
@@ -190,7 +196,6 @@ function interaction(id: string, type: number) {
   };
 }
 
-/** A click on a button of a message, as Discord sends it. */
 function componentClick(id: string, customId: string, on: ReturnType<typeof message>) {
   return { ...interaction(id, 3), message: on, data: { custom_id: customId, component_type: 2 } };
 }
@@ -199,7 +204,6 @@ describe("Discord channel", () => {
   it("connects through the gateway and stores events in Discord's order, its own messages too", async () => {
     const { fake, channel, gateway, translate } = await connect();
     expect(channel.me).toEqual({ address: "discord:@100", name: "Pots", bot: true });
-    // The token goes only to Discord's API.
     expect(fake.requested("GET", "/gateway/bot")[0]!.auth).toBe("Bot test-token");
 
     const stored = await gateway([
@@ -236,12 +240,10 @@ describe("Discord channel", () => {
       return receive(id, raw);
     };
     for (const id of ["501", "502", "503"]) fake.dispatch("MESSAGE_CREATE", message({ id }));
-    await sleep(200); // the dispatches reach the adapter; 501 is being stored, 502 and 503 wait behind it
+    await sleep(200);
     const stopping = channel.stop();
     release();
     await stopping;
-    // Discord does not send an event again, so the ones taken are stored before stop ends; 503 is given up after the
-    // stop, after one more try.
     expect(events.map((event) => event.raw.d.id)).toEqual(["501", "502"]);
     expect(logs.filter((line) => line.includes('"event":"MESSAGE_CREATE:session-1:5"')).at(-1)).toContain("gateway event not stored, and the channel stopped");
   });
@@ -255,7 +257,6 @@ describe("Discord channel", () => {
     ]);
     expect(inThread!.raw.parent).toBe("20");
     expect(reaction!.raw.parent).toBe("20");
-    // Another run, where Discord does not know the thread any more (GET /channels/600 answers 404).
     const second = await connect();
     expect(await second.translate(inThread!.raw)).toMatchObject([{ message: "discord:#20/600/601", thread: "discord:#20/600", place: { address: "discord:#20" } }]);
     expect(await second.translate(reaction!.raw)).toMatchObject([{ message: "discord:#20/600/601", thread: "discord:#20/600" }]);
@@ -279,7 +280,6 @@ describe("Discord channel", () => {
     expect(happening).toEqual({
       kind: "message",
       at: Date.parse(TIME),
-      // The channel has no topic: an empty description, so the log drops one it had.
       place: { address: "discord:#20", kind: "channel", name: "Lab #general", description: "" },
       message: "discord:#20/501",
       person: { address: "discord:@200", name: "Alice", bot: false },
@@ -325,9 +325,7 @@ describe("Discord channel", () => {
       threadName: "Release plan",
       threadRoot: "discord:#20/600",
     });
-    // A forum post's first message is in the post and has its ID: its address is the thread's.
-    expect(post).toMatchObject({ place: { address: "discord:#21", name: "Lab #ideas" }, message: "discord:#21/800", thread: "discord:#21/800", threadName: "New idea" });
-    // A thread that is renamed: its new name.
+    expect(post).toMatchObject({ place: { address: "discord:#21", name: "Lab #ideas", kind: "forum" }, message: "discord:#21/800", thread: "discord:#21/800", threadName: "New idea" });
     const [renamed] = await gateway([["THREAD_UPDATE", { ...thread("600", "20", "Release plan, v2") }]]);
     expect(await translate(renamed!.raw)).toMatchObject([{ kind: "system", thread: "discord:#20/600", threadName: "Release plan, v2" }]);
   });
@@ -349,14 +347,50 @@ describe("Discord channel", () => {
     expect(first!.nested).toBeUndefined();
     expect(reply).toMatchObject({ message: "discord:#22/701", replyTo: "discord:#22/700", person: { address: "discord:@201", bot: true } });
     expect(reply!.thread).toBeUndefined();
-    // The message it answers, whole in raw, and cut to its ID, author, channel and time for a log that keeps no copy of
-    // its author's words; none for the bot's own.
     expect((reply!.raw as { referenced_message: unknown }).referenced_message).toEqual(answered);
     expect(reply!.nested).toEqual({
       person: "discord:@200",
       raw: { ...(reply!.raw as object), referenced_message: { id: "700", channel_id: "22", guild_id: "10", type: 0, timestamp: answered.timestamp, author: ALICE } },
     });
     expect(toBot!.nested).toBeUndefined();
+    expect(reply!.quote).toEqual({ author: "Alice", text: "v2 is out" });
+    expect(toBot!.quote).toEqual({ author: "Pots", text: "shall I ship v3?" });
+  });
+
+  it("marks a forward, a reply to a deleted message and link previews, and names people by their own name, not a server's nickname", async () => {
+    const { gateway, translate } = await connect();
+    const events = await gateway([
+      ["MESSAGE_CREATE", message({ id: "710", content: "", message_reference: { type: 1, message_id: "9", channel_id: "99" }, message_snapshots: [{ message: { content: "the plan" } }] })],
+      ["MESSAGE_CREATE", message({ id: "711", type: 19, content: "?", message_reference: { message_id: "700", channel_id: "20" }, referenced_message: null })],
+      [
+        "MESSAGE_CREATE",
+        message({
+          id: "712",
+          content: "look https://example.com/a",
+          member: { ...member(), nick: "Ally" },
+          embeds: [{ type: "article", url: "https://example.com/a", provider: { name: "Example" }, title: "A", description: "About A" }, { type: "rich", title: "a card" }],
+        }),
+      ],
+    ]);
+    const [forward, toDeleted, linked] = await Promise.all(events.map(async (event) => (await translate(event.raw))[0]!));
+    expect(forward).toMatchObject({ forwardedFrom: "", text: "the plan" });
+    expect(forward!.quote).toBeUndefined();
+    expect(toDeleted).toMatchObject({ replyTo: "discord:#20/700", quote: { deleted: true } });
+    expect(linked).toMatchObject({
+      person: { address: "discord:@200", name: "Alice" },
+      previews: [{ url: "https://example.com/a", site: "Example", title: "A", text: "About A" }],
+    });
+    const { embeds: _embeds, attachments: _attachments, ...withoutEmbeds } = message({ id: "713", pinned: true });
+    const updates = await gateway([
+      ["MESSAGE_UPDATE", message({ id: "712", content: "look https://example.com/a", embeds: [] })],
+      ["MESSAGE_UPDATE", withoutEmbeds],
+    ]);
+    const [cleared, untouched] = await Promise.all(updates.map(async (event) => (await translate(event.raw))[0]!));
+    expect(cleared!.previews).toEqual([]);
+    expect(untouched).toMatchObject({ message: "discord:#20/713" });
+    expect(untouched!.previews).toBeUndefined();
+    expect(cleared!.files).toEqual([]);
+    expect(untouched!.files).toBeUndefined();
   });
 
   it("makes a server's welcome message a join, once, and leaves out the bot's own", async () => {
@@ -369,7 +403,6 @@ describe("Discord channel", () => {
     expect(await translate(alice!.raw)).toEqual([
       expect.objectContaining({ kind: "join", place: expect.objectContaining({ address: "discord:#20" }), person: expect.objectContaining({ address: "discord:@200" }), fromMe: false }),
     ]);
-    // The same welcome message read again by a backfill is no second join.
     expect(await translate({ source: "history", message: alice!.raw.d })).toEqual([]);
   });
 
@@ -388,7 +421,6 @@ describe("Discord channel", () => {
     expect(renamed).toMatchObject({ kind: "system", message: "discord:#20/521", text: 'changed the channel\'s name to "launch-room"' });
     expect(other).toMatchObject({ kind: "system", text: "Discord system message RoleSubscriptionPurchase: joined Gold" });
     expect(archived).toMatchObject({ kind: "system", thread: "discord:#20/600", text: 'the thread "Release plan" was archived' });
-    // Read again by a backfill, a system message would be a second event.
     expect(await translate({ source: "history", message: events[0]!.raw.d })).toEqual([]);
   });
 
@@ -409,24 +441,23 @@ describe("Discord channel", () => {
   });
 
   it("translates an edit once, an update, a delete and reactions", async () => {
-    const { fake, gateway, translate } = await connect();
+    const { fake, gateway, logInOrder } = await connect();
     fake.route("GET", "/users/201", () => BOB);
     const edited = "2026-11-05T01:05:00.000000+00:00";
     const events = await gateway(
       [
         ["MESSAGE_CREATE", message({ content: "see https://example.com" })],
         ["MESSAGE_UPDATE", message({ content: "see https://example.com/new", edited_timestamp: edited })],
-        // The link preview of the edited text: the same edit, so not stored again.
         ["MESSAGE_UPDATE", message({ content: "see https://example.com/new", edited_timestamp: edited, embeds: [{ type: "link", url: "https://example.com/new" }] })],
         ["MESSAGE_UPDATE", message({ id: "502", content: "pinned now", pinned: true })],
         ["MESSAGE_REACTION_ADD", { user_id: ALICE.id, channel_id: "20", message_id: "501", guild_id: "10", member: { ...member(), user: ALICE }, emoji: { id: null, name: "👍" }, burst: false, type: 0 }],
         ["MESSAGE_REACTION_REMOVE", { user_id: BOB.id, channel_id: "20", message_id: "501", guild_id: "10", emoji: { id: "900", name: "blob", animated: false }, burst: false, type: 0 }],
         ["MESSAGE_DELETE", { id: "501", channel_id: "20", guild_id: "10" }],
       ],
-      6,
     );
-    const [, edit, update, added, removed, deleted] = await Promise.all(events.map(async (event) => (await translate(event.raw))[0]!));
+    const [, edit, preview, update, added, removed, deleted] = await logInOrder(events.map((event) => event.raw));
     expect(edit).toMatchObject({ kind: "edit", at: Date.parse(edited), message: "discord:#20/501", text: "see https://example.com/new", person: { name: "Alice" } });
+    expect(preview).toMatchObject({ kind: "update", message: "discord:#20/501", previews: [{ url: "https://example.com/new" }] });
     expect(update).toMatchObject({ kind: "update", message: "discord:#20/502", fromMe: false });
     expect(update!.person).toBeUndefined();
     expect(added).toMatchObject({ kind: "reaction_added", message: "discord:#20/501", person: { address: "discord:@200" }, text: "👍", fromMe: false });
@@ -434,19 +465,71 @@ describe("Discord channel", () => {
     expect(deleted).toMatchObject({ kind: "delete", message: "discord:#20/501", place: { address: "discord:#20" }, fromMe: false });
   });
 
-  it("stores the bot being added to and removed from a server, not a server coming back after an outage", async () => {
+  it("logs one edit, and each later update of the edited message, such as its link preview, as an update, also after a restart", async () => {
+    const log = new Map<string, unknown>();
+    const first = await connect({ log });
+    const edited = "2026-12-19T10:17:31.906232+00:00";
+    const preview = { type: "link", url: "https://example.com/new", title: "New" };
+    const events = await first.gateway([
+      ["MESSAGE_UPDATE", message({ content: "see https://example.com/new", edited_timestamp: edited, embeds: [] })],
+      ["MESSAGE_UPDATE", message({ content: "see https://example.com/new", edited_timestamp: "2026-12-19T10:17:31.906000+00:00", embeds: [preview] })],
+    ]);
+    const [edit, update] = await first.logInOrder(events.map((event) => event.raw));
+    expect(edit).toMatchObject({ kind: "edit", at: Date.parse(edited), message: "discord:#20/501", previews: [] });
+    expect(update).toMatchObject({ kind: "update", message: "discord:#20/501", previews: [{ url: "https://example.com/new", title: "New" }] });
+    await first.channel.stop();
+    const again = await connect({ log });
+    const [hidden] = await again.gateway([["MESSAGE_UPDATE", message({ content: "see https://example.com/new", edited_timestamp: "2026-12-19T10:17:31.906000+00:00", embeds: [], flags: 4 })]]);
+    expect(await again.logInOrder([hidden!.raw])).toMatchObject([{ kind: "update", message: "discord:#20/501", previews: [] }]);
+  });
+
+  it("logs the changes Discord sends unasked, and what it does not know, by Discord's name, with where and who", async () => {
+    const { fake, gateway, translate } = await connect();
+    const pinned = { guild_id: "10", channel_id: "20", last_pin_timestamp: "2026-12-19T10:17:31+00:00" };
+    const role = { guild_id: "10", role: { id: "70", name: "ops", permissions: "0", position: 1, color: 0, hoist: false, managed: false, mentionable: true, flags: 0 } };
+    await gateway([["THREAD_CREATE", thread("600", "20", "Release plan")]]);
+    const events = await gateway([
+      ["CHANNEL_UPDATE", { ...textChannel("20", "general"), guild_id: "10", topic: "new topic" }],
+      ["CHANNEL_PINS_UPDATE", pinned],
+      ["GUILD_ROLE_UPDATE", role],
+      ["GUILD_UPDATE", { id: "10", name: "Lab", roles: [role.role], emojis: [] }],
+      ["GUILD_DELETE", { id: "10", unavailable: true }],
+      ["THREAD_MEMBERS_UPDATE", { id: "600", guild_id: "10", member_count: 2, removed_member_ids: ["100"] }],
+      ["MESSAGE_REACTION_REMOVE_ALL", { channel_id: "20", message_id: "501", guild_id: "10" }],
+      ["ENTITLEMENT_CREATE", { id: "80", sku_id: "81", application_id: "100", user_id: "100", type: 8, deleted: false }],
+      ["SOMETHING_NEW", { channel_id: "20", guild_id: "10", detail: "x" }],
+      ["CHANNEL_DELETE", { ...textChannel("21", "ideas", 15), guild_id: "10" }],
+    ]);
+    const happenings = (await Promise.all(events.map((event) => translate(event.raw)))).flat();
+    expect(happenings.map((h) => [h.kind, h.text, h.place?.address, h.message ?? h.thread, h.person?.address])).toEqual([
+      ["state", "CHANNEL_UPDATE", "discord:#20", undefined, undefined],
+      ["state", "CHANNEL_PINS_UPDATE", "discord:#20", undefined, undefined],
+      ["state", "GUILD_ROLE_UPDATE, server 10", undefined, undefined, undefined],
+      ["state", "GUILD_UPDATE, server 10", undefined, undefined, undefined],
+      ["state", "GUILD_DELETE, server 10", undefined, undefined, undefined],
+      ["state", "THREAD_MEMBERS_UPDATE", "discord:#20", "discord:#20/600", undefined],
+      ["state", "MESSAGE_REACTION_REMOVE_ALL", "discord:#20", "discord:#20/501", undefined],
+      ["state", "ENTITLEMENT_CREATE", undefined, undefined, "discord:@100"],
+      ["state", "SOMETHING_NEW", "discord:#20", undefined, undefined],
+      ["state", "CHANNEL_DELETE", "discord:#21", undefined, undefined],
+    ]);
+    expect(happenings.at(-1)!.place).toEqual({ address: "discord:#21", kind: "forum" });
+    expect(fake.requested("GET", "/channels/\\d+")).toEqual([]);
+    expect(happenings[2]!.raw).toEqual(role);
+    expect(happenings[3]!.raw).toEqual({ id: "10", name: "Lab" });
+  });
+
+  it("stores the bot being added to and removed from a server, not the state of a server it is in", async () => {
     const { gateway, translate } = await connect();
     const events = await gateway(
       [
         ["GUILD_CREATE", GUILD],
         ["GUILD_CREATE", { ...GUILD, id: "11", name: "Shop", members: [], channels: [textChannel("40", "sales")] }],
-        ["GUILD_DELETE", { id: "10", unavailable: true }],
         ["GUILD_DELETE", { id: "11" }],
       ],
       2,
     );
     expect(events.map((event) => event.raw.t)).toEqual(["GUILD_CREATE", "GUILD_DELETE"]);
-    // Channels, roles and members are not kept with the event.
     expect(events[0]!.raw.d.channels).toBeUndefined();
     expect(await translate(events[0]!.raw)).toMatchObject([{ kind: "join", person: { address: "discord:@100" }, fromMe: false, text: 'added to the server "Shop" (ID 11)' }]);
     expect(await translate(events[1]!.raw)).toMatchObject([{ kind: "leave", fromMe: false, text: "removed from the server (ID 11)" }]);
@@ -487,6 +570,55 @@ describe("Discord channel", () => {
     ]);
   });
 
+  it("answers the first single-use press with the message update, the second with an ack", async () => {
+    const { fake, gateway, translate, sink } = await connect();
+    const presses = trackPresses(sink);
+    fake.route("POST", "/interactions/(\\d+)/([\\w-]+)/callback", () => undefined);
+    const test = { type: 2, style: 1, custom_id: "once:test", label: "Test" };
+    const prod = { type: 2, style: 4, custom_id: "once:prod", label: "Production" };
+    const more = { type: 2, style: 5, url: "https://example.com", label: "Details" };
+    const text = { type: 10, content: "Where to?" };
+    const asked = message({ id: "700", flags: 32768, author: BOT, components: [
+      { type: 9, components: [text], accessory: test }, { type: 1, components: [prod, more] },
+    ] });
+    const clicks = await gateway([
+      ["INTERACTION_CREATE", componentClick("961", "once:test", asked)],
+      ["INTERACTION_CREATE", componentClick("962", "once:prod", asked)],
+    ]);
+    await until(() => fake.requested("POST", "/interactions/\\d+/[\\w-]+/callback").length === 2);
+    expect(presses).toEqual(["discord:#20/700", "discord:#20/700"]);
+    expect(fake.requested("POST", "/interactions/961/[\\w-]+/callback")[0]!.body).toEqual({ type: 7, data: { components: [
+      { type: 9, components: [text], accessory: { ...test, disabled: true, label: "✓ Test — Alice" } },
+      { type: 1, components: [{ ...prod, disabled: true }, more] },
+    ] } });
+    expect(fake.requested("POST", "/interactions/962/[\\w-]+/callback")[0]!.body).toEqual({ type: 6 });
+    expect(await translate(clicks[0]!.raw)).toMatchObject([{ text: 'clicked button "Test" (custom_id test)', raw: { data: { custom_id: "once:test" } } }]);
+  });
+
+  it("cuts a pressed single-use button's label so that it keeps Discord's 80-character limit with the mark and the name", async () => {
+    const { fake, gateway, sink } = await connect();
+    trackPresses(sink);
+    fake.route("POST", "/interactions/(\\d+)/([\\w-]+)/callback", () => undefined);
+    const long = { type: 2, style: 1, custom_id: "once:long", label: "y".repeat(80) };
+    await gateway([["INTERACTION_CREATE", componentClick("963", "once:long", message({ id: "701", author: BOT, components: [{ type: 1, components: [long] }] }))]]);
+    await until(() => fake.requested("POST", "/interactions/963/[\\w-]+/callback").length === 1);
+    const body = fake.requested("POST", "/interactions/963/[\\w-]+/callback")[0]!.body as { data: { components: { components: { label: string }[] }[] } };
+    expect(body.data.components[0]!.components[0]!.label).toBe(`✓ ${"y".repeat(70)} — Alice`);
+  });
+
+  it("still acknowledges and logs the click if Discord refuses the message update", async () => {
+    const { fake, gateway, translate, sink, logs } = await connect();
+    trackPresses(sink);
+    fake.route("POST", "/interactions/(\\d+)/([\\w-]+)/callback", ({ body }) => body.type === 7 ? new Reply(400, { code: 50035, message: "Invalid Form Body" }) : undefined);
+    const asked = message({ author: BOT, components: [{ type: 1, components: [{ type: 2, style: 1, custom_id: "once:yes", label: "Yes" }] }] });
+    const [click] = await gateway([["INTERACTION_CREATE", componentClick("963", "once:yes", asked)]]);
+    await until(() => fake.requested("POST", "/interactions/963/[\\w-]+/callback").length === 2);
+    expect(fake.requested("POST", "/interactions/963/[\\w-]+/callback").map((request) => request.body.type)).toEqual([7, 6]);
+    expect(logs.join(" ")).toContain("buttons not changed");
+    expect(logs.join(" ")).not.toContain(INTERACTION_TOKEN);
+    expect(await translate(click!.raw)).toMatchObject([{ kind: "interaction", text: 'clicked button "Yes" (custom_id yes)' }]);
+  });
+
   it("answers a click on a form: button with the stored form as its one first answer, and other clicks with later", async () => {
     const form = {
       title: "Deploy",
@@ -515,9 +647,7 @@ describe("Discord channel", () => {
     ]);
     await until(() => fake.requested("POST", "/interactions/\\d+/[\\w-]+/callback").length === 4);
     const answers = Object.fromEntries(fake.requested("POST", "/interactions/\\d+/[\\w-]+/callback").map((request) => [request.path.split("/")[2], request.body]));
-    // The form is the first answer, and the only one; its custom_id is the button's, so the submission says which form it is.
     expect(answers).toEqual({ "951": { type: 9, data: { ...form, custom_id: "form:deploy:prod" } }, "952": { type: 6 }, "953": { type: 6 }, "954": { type: 6 } });
-    // The form itself is not stored with the click: pots form list has it.
     expect(clicks[0]!.raw.form).toEqual({ name: "deploy", extra: "prod", opened: true });
     expect(await translate(clicks[0]!.raw)).toMatchObject([
       { kind: "form_opened", place: { address: "discord:#20" }, message: "discord:#20/700", person: { address: "discord:@200" }, text: 'opened form deploy for them: clicked button "Fill in" (custom_id form:deploy:prod)' },
@@ -641,9 +771,7 @@ describe("Discord channel", () => {
   it("refuses a text over 2000 characters after Markdown, and send never cuts one", async () => {
     const { fake, channel } = await connect();
     expect(channel.checkText("discord:#20", "x".repeat(2000))).toBeUndefined();
-    // Emoji count once each, as Discord counts them.
     expect(channel.checkText("discord:#20", "😀".repeat(2000))).toBeUndefined();
-    // A person address becomes the shorter <@200> before the count.
     expect(channel.checkText("discord:#20", `${"x".repeat(1990)}<discord:@200>`)).toBeUndefined();
     const refusal = "Discord allows at most 2000 characters in one message; this one has 2001. Send it in parts.";
     expect(channel.checkText("discord:#20", "x".repeat(2001))).toBe(refusal);
@@ -656,14 +784,28 @@ describe("Discord channel", () => {
     const content = () => fake.requested("POST", "/channels/\\d+/messages").at(-1)!.body.content;
     await channel.send("discord:#20", "见 https://example.com/a，看看。（https://example.com/b）", "s1");
     expect(content()).toBe("见 <https://example.com/a>，看看。（<https://example.com/b>）");
-    // Discord links a bare URL right after Chinese text itself, with its preview, and ends it at any space.
     await channel.send("discord:#20", "链接：https://example.com/a\u3000看看", "s2");
     expect(content()).toBe("链接：https://example.com/a\u3000看看");
-    // At the limit, the text goes as it is.
     const full = `${"x".repeat(1978)} https://example.com/。`;
     expect(full).toHaveLength(2000);
     await channel.send("discord:#20", full, "s3");
     expect(content()).toBe(full);
+  });
+
+  it("says that a send surely did not go out when Discord refused it or was not there, and not when an earlier try may have gone through", async () => {
+    const { fake, channel } = await connect();
+    const answers: Reply[] = [];
+    fake.route("POST", "/channels/(\\d+)/messages", () => answers.shift());
+    const failure = () => channel.send("discord:#20", "hi", "s1").then(() => undefined, (error: unknown) => error);
+    const refused = () => new Reply(403, { message: "Missing Access", code: 50001 });
+    answers.push(refused());
+    expect(await failure()).toBeInstanceOf(NotSent);
+    answers.push(new Reply(503, { message: "unavailable" }), refused());
+    const unclear = await failure();
+    expect(String(unclear)).toContain("Missing Access");
+    expect(unclear).not.toBeInstanceOf(NotSent);
+    await fake.close();
+    await vi.waitFor(async () => expect(await failure()).toBeInstanceOf(NotSent));
   });
 
   it("sends with a nonce from the send ID, and replies as Discord replies", async () => {
@@ -672,7 +814,6 @@ describe("Discord channel", () => {
     fake.route("POST", "/users/@me/channels", () => ({ id: "700", type: 1, last_message_id: null, recipients: [ALICE] }));
     const body = () => fake.requested("POST", "/channels/\\d+/messages").at(-1)!;
 
-    // A place: a post in it.
     const sent = await channel.send("discord:#20", "hi **there** <discord:@200> in <discord:#20>, @here", "tool:abc");
     expect(body().path).toBe("/channels/20/messages");
     expect(body().body).toEqual({ content: "hi **there** <@200> in <#20>, @here", nonce: expect.any(String), enforce_nonce: true });
@@ -680,39 +821,31 @@ describe("Discord channel", () => {
     expect(nonce.length).toBeLessThanOrEqual(25);
     expect(sent).toMatchObject({ message: "discord:#20/901", place: "discord:#20" });
     expect(await translate(sent.raw)).toMatchObject([{ kind: "message", message: "discord:#20/901", fromMe: true, sendId: "tool:abc" }]);
-    // The same send ID again: the same nonce, so Discord gives back the first message.
     await channel.send("discord:#20", "hi", "tool:abc");
     expect(body().body.nonce).toBe(nonce);
 
-    // A message with no thread: a reply in its channel.
     await channel.send("discord:#20/501", "answer", "s2");
     expect(fake.requested("GET", "/channels/501")).toHaveLength(1);
     expect(body()).toMatchObject({ path: "/channels/20/messages", body: { message_reference: { message_id: "501" } } });
 
-    // A message in a thread: a reply in the thread.
     const inThread = await channel.send("discord:#20/600/601", "in thread", "s3");
     expect(body()).toMatchObject({ path: "/channels/600/messages", body: { message_reference: { message_id: "601" } } });
     expect(inThread).toMatchObject({ message: "discord:#20/600/904", place: "discord:#20" });
 
-    // The thread (its first message, which is in the channel): a post in the thread, never a new thread.
     await channel.send("discord:#20/600", "to the thread", "s4");
     expect(body().path).toBe("/channels/600/messages");
     expect(body().body.message_reference).toBeUndefined();
     expect(fake.requested("POST", "/channels/\\d+/messages/\\d+/threads")).toEqual([]);
 
-    // A forum post's first message is in the post: a reply there.
     await channel.send("discord:#21/800", "nice idea", "s5");
     expect(body()).toMatchObject({ path: "/channels/800/messages", body: { message_reference: { message_id: "800" } } });
 
-    // A person: a DM, opened once.
     const dm = await channel.send("discord:@200", "psst", "s6");
     await channel.send("discord:@200", "again", "s7");
     expect(fake.requested("POST", "/users/@me/channels").map((request) => request.body)).toEqual([{ recipient_id: "200" }]);
     expect(body().path).toBe("/channels/700/messages");
     expect(dm).toMatchObject({ place: "discord:#700", message: "discord:#700/907" });
-    expect(await channel.findSent("discord:#20", "tool:abc", 0)).toBeUndefined();
 
-    // An address written with an extra @, as in Discord's own <@…>, mentions all the same.
     await channel.send("discord:#20", "<@discord:@200> in <@discord:#20>", "tool:at");
     expect(body().body).toMatchObject({ content: "<@200> in <#20>" });
   });
@@ -772,280 +905,162 @@ describe("Discord channel", () => {
     await expect(channel.fetchFile({ url: "http://cdn.discordapp.com/a.png" }, signal)).rejects.toThrow("not a Discord file URL");
   });
 
-  it("backfills nothing on the first start", async () => {
-    const { fake, channel, sink } = await connect();
-    await channel.backfill(sink);
-    expect(fake.requested("GET", "/users/@me/guilds")).toEqual([]);
-  });
-
-  it("backfills each place after its newest logged message, oldest first, and goes on past a place that fails", async () => {
-    const lastAlive = Date.parse("2026-11-05T00:00:00Z");
-    const since = String((BigInt(lastAlive) - 1420070400000n) << 22n);
-    const { fake, channel, sink, events, logs, translate } = await connect({
-      lastAlive,
-      newest: { "discord:#20": "discord:#20/600/2000", "discord:#24": "discord:#24/1999" },
-      places: ["discord:#20", "discord:#24", "discord:#700", "discord:#999"],
-    });
-    const at = (id: number) => message({ id: String(id), channel_type: undefined, guild_id: undefined, member: undefined });
+  it("reads each place from its start, oldest first, its threads too, and says which it could not read", async () => {
+    const since = Date.parse("2026-11-05T00:00:00Z");
+    const at = (minutes: number, n = 0) => String(BigInt(snowflake(since + minutes * 60_000)) + BigInt(n));
+    const { fake, channel, sink, events, translate } = await connect({ places: ["discord:#20", "discord:#24", "discord:#700", "discord:#999"] });
+    const post = (id: string, channel_id = "20") => message({ id, channel_id, channel_type: undefined, guild_id: undefined, member: undefined });
+    const archived = (id: string, when: string, last: string) => ({ ...thread(id, "20", `old ${id}`), last_message_id: last, thread_metadata: { archived: true, archive_timestamp: when } });
+    const general = Array.from({ length: 101 }, (_, index) => at(1, index));
     fake.route("GET", "/users/@me/guilds", () => [{ id: "10", name: "Lab" }]);
     fake.route("GET", "/guilds/10/channels", () => [
-      { ...textChannel("20", "general", 0, "2101"), guild_id: "10" },
-      { ...textChannel("21", "ideas", 15, "2300"), guild_id: "10" },
+      { ...textChannel("20", "general", 0, general.at(-1)!), guild_id: "10" },
+      { ...textChannel("21", "ideas", 15, at(9)), guild_id: "10" },
       { ...textChannel("22", "voice", 2, null), guild_id: "10" },
-      { ...textChannel("23", "secret", 0, String(BigInt(since) + 5n)), guild_id: "10" },
-      { ...textChannel("24", "quiet", 0, "1999"), guild_id: "10" },
-      { ...textChannel("25", "news", 5, String(BigInt(since) + 5n)), guild_id: "10" },
+      { ...textChannel("23", "secret", 0, at(5)), guild_id: "10" },
+      { ...textChannel("24", "quiet", 0, at(-1)), guild_id: "10" },
+      { ...textChannel("25", "news", 5, at(5)), guild_id: "10" },
     ]);
-    fake.route("GET", "/guilds/10/threads/active", () => ({ threads: [{ ...thread("600", "20", "Release plan"), last_message_id: "2150" }], members: [] }));
-    // Discord gives the newest first; 101 messages come in two pages.
+    fake.route("GET", "/guilds/10/threads/active", () => ({ threads: [{ ...thread("600", "20", "Release plan"), last_message_id: at(2) }], members: [] }));
     fake.route("GET", "/channels/20/messages", (request) => {
-      const after = Number(request.query.get("after"));
-      const ids = Array.from({ length: 101 }, (_, index) => 2001 + index).filter((id) => id > after).slice(0, 100);
-      return ids.reverse().map((id) => at(id));
+      const after = BigInt(request.query.get("after")!);
+      return general.filter((id) => BigInt(id) > after).slice(0, 100).reverse().map((id) => post(id));
     });
     fake.route("GET", "/channels/23/messages", () => new Reply(403, { message: "Missing Access", code: 50001 }));
     fake.route("GET", "/channels/25/messages", () => new Reply(400, { message: "Bad", code: 0 }));
-    fake.route("GET", "/channels/600/messages", () => [{ ...at(2150), channel_id: "600" }]);
-    // Archived threads: one archived after the place's start, one before (Discord lists the last archived first).
-    const archived = (id: string, when: string, last: string) => ({ ...thread(id, "20", `old ${id}`), last_message_id: last, thread_metadata: { archived: true, archive_timestamp: when } });
+    fake.route("GET", "/channels/600/messages", () => [post(at(2), "600")]);
     fake.route("GET", "/channels/\\d+/threads/archived/public", () => ({ threads: [], members: [], has_more: false }));
     fake.route("GET", "/channels/20/threads/archived/public", () => ({
-      threads: [archived("610", "2026-11-05T00:30:00.000000+00:00", "2160"), archived("611", "2014-12-01T00:00:00.000000+00:00", "2170")],
+      threads: [archived("610", "2026-11-05T00:30:00.000000+00:00", at(3)), archived("611", "2014-12-01T00:00:00.000000+00:00", at(4))],
       members: [],
       has_more: false,
     }));
     fake.route("GET", "/channels/23/threads/archived/public", () => new Reply(403, { message: "Missing Access", code: 50001 }));
-    fake.route("GET", "/channels/610/messages", () => [{ ...at(2160), channel_id: "610" }]);
-    fake.route("GET", "/channels/700", () => ({ id: "700", type: 1, last_message_id: String(BigInt(since) + 1n), recipients: [ALICE] }));
-    fake.route("GET", "/channels/700/messages", () => [{ ...at(0), id: String(BigInt(since) + 1n), channel_id: "700" }]);
+    fake.route("GET", "/channels/610/messages", () => [post(at(3), "610")]);
+    fake.route("GET", "/channels/700", () => ({ id: "700", type: 1, last_message_id: at(4), recipients: [ALICE] }));
+    fake.route("GET", "/channels/700/messages", () => [post(at(4), "700")]);
 
-    await channel.backfill(sink);
-    const ids = events.map((event) => event.id);
-    expect(ids.slice(0, 101)).toEqual(Array.from({ length: 101 }, (_, index) => `history:${2001 + index}:`));
-    expect(ids.slice(101)).toEqual(["history:2150:", "history:2160:", `history:${BigInt(since) + 1n}:`]);
-    // A message read from a thread keeps the channel the thread is in.
+    const { missed, read, unread } = missedSince(since);
+    await channel.backfill(sink, missed);
+    expect(events.map((event) => event.id)).toEqual([...general, at(2), at(3), at(4)].map((id) => `history:${id}:`));
     expect(events[101]!.raw.parent).toBe("20");
-    // A thread archived before the place's start is not read.
     expect(fake.requested("GET", "/channels/611/messages")).toEqual([]);
-    expect(fake.requested("GET", "/channels/20/messages").map((request) => request.query.get("after"))).toEqual(["2000", "2100"]);
-    // A thread starts where its channel's place starts.
-    expect(fake.requested("GET", "/channels/600/messages")[0]!.query.get("after")).toBe("2000");
-    // A place with nothing logged starts at the last time the gateway ran.
-    expect(fake.requested("GET", "/channels/700/messages")[0]!.query.get("after")).toBe(since);
-    // Nothing after the newest logged message, or no messages of its own: not asked.
     for (const quiet of ["21", "22", "24"]) expect(fake.requested("GET", `/channels/${quiet}/messages`)).toEqual([]);
-    // A channel the bot may not read is skipped quietly; another failure is logged, and the rest goes on.
-    expect(logs.filter((line) => line.startsWith("backfill skipped a place"))).toEqual([expect.stringContaining('"channel":"25"')]);
-    expect(logs.at(-1)).toBe('backfill done {"messages":104}');
-
+    expect(read).toEqual(["20", "21", "22", "23", "24", "700", "999"].map((id) => `discord:#${id}`));
+    expect(unread).toEqual({ "discord:#25": expect.stringContaining("Bad") });
     expect(await translate(events[101]!.raw)).toMatchObject([
-      { kind: "message", place: { address: "discord:#20", name: "Lab #general" }, message: "discord:#20/600/2150", thread: "discord:#20/600" },
+      { kind: "message", place: { address: "discord:#20", name: "Lab #general" }, message: `discord:#20/600/${at(2)}`, thread: "discord:#20/600" },
     ]);
   });
 
-  /** Server Lab with only #general, which has messages up to an hour from now. */
-  function oneChannel(fake: FakeDiscord) {
-    fake.route("GET", "/users/@me/guilds", () => [{ id: "10" }]);
-    fake.route("GET", "/guilds/10/channels", () => [{ ...textChannel("20", "general", 0, snowflake(Date.now() + 3_600_000)), guild_id: "10" }]);
-    fake.route("GET", "/guilds/10/threads/active", () => ({ threads: [], members: [] }));
-    fake.route("GET", "/channels/20/threads/archived/public", () => ({ threads: [], members: [], has_more: false }));
-    fake.route("GET", "/channels/20/messages", () => []);
-  }
-
-  it("starts the backfill where the log was when the channel started, not after live messages", async () => {
-    const newest: Record<string, string> = { "discord:#20": "discord:#20/2000" };
-    const { fake, channel, sink, gateway } = await connect({ lastAlive: Date.now() - 600_000, newest, places: ["discord:#20"] });
-    oneChannel(fake);
-    // A live message is stored and logged before the gateway's backfill reads.
-    await gateway([["MESSAGE_CREATE", message({ id: snowflake(Date.now()) })]]);
-    newest["discord:#20"] = `discord:#20/${snowflake(Date.now())}`;
-    await channel.backfill(sink);
-    expect(fake.requested("GET", "/channels/20/messages").map((request) => request.query.get("after"))).toEqual(["2000"]);
-  });
-
-  it("keeps where a backfill that failed began, which live messages do not move, and the next start reads from there", async () => {
-    const { fake, channel, sink, events, gateway, dir } = await connect({ lastAlive: Date.now() - 600_000, newest: { "discord:#20": "discord:#20/2000" }, places: ["discord:#20"] });
-    const kept = () => JSON.parse(readFileSync(join(dir, "channels", "discord.json"), "utf8")).recovering;
-    oneChannel(fake);
-    // While the gateway was down, two messages came to #general; Discord refuses them for now.
-    let refuse = true;
-    fake.route("GET", "/channels/20/messages", () =>
-      refuse ? new Reply(400, { message: "Bad", code: 0 }) : [message({ id: "2002", channel_type: undefined, guild_id: undefined }), message({ id: "2001", channel_type: undefined, guild_id: undefined })],
-    );
-    await channel.backfill(sink);
-    expect(events).toEqual([]);
-    expect(kept()).toEqual({ 20: "2000" });
-
-    // A live message comes after: the log's newest message is now past the two that were not read.
-    const live = snowflake(Date.now());
-    await gateway([["MESSAGE_CREATE", message({ id: live })]]);
-    expect(kept()).toEqual({ 20: "2000" });
-    await channel.stop();
-
-    // The next start, with the live message as the newest logged one: it reads from where the failed backfill began.
-    refuse = false;
-    const again = new DiscordChannel("discord", join(dir, "discord.env"), { botDir: dir, botName: "Pots", log: () => {} }, fake.api);
-    cleanup.push(() => again.stop());
-    const later = memorySink({ lastAlive: Date.now(), newest: { "discord:#20": `discord:#20/${live}` }, places: ["discord:#20"] });
-    await again.start(later.sink);
-    await again.backfill(later.sink);
-    expect(fake.requested("GET", "/channels/20/messages").at(-1)!.query.get("after")).toBe("2000");
-    expect(later.events.map((event) => event.id)).toEqual(["history:2001:", "history:2002:"]);
-    expect(kept()).toEqual({});
-  });
-
-  it("keeps a new session's start at once, so a backfill that could not list a server loses nothing at the next start", { timeout: 20_000 }, async () => {
-    const { fake, channel, sink, gateway, dir } = await connect({ lastAlive: Date.now() - 600_000, newest: { "discord:#20": "discord:#20/2000" }, places: ["discord:#20"] });
-    oneChannel(fake);
-    await channel.backfill(sink);
-    // #general's messages: one that comes while the gateway is away, and a live one after the new session.
-    const posted: string[] = [];
-    fake.route("GET", "/channels/20/messages", (request) =>
-      posted
-        .filter((id) => BigInt(id) > BigInt(request.query.get("after")!))
-        .reverse()
-        .map((id) => message({ id, channel_type: undefined, guild_id: undefined })),
-    );
-    let listing = false;
-    fake.route("GET", "/guilds/10/threads/active", () => (listing ? { threads: [], members: [] } : new Reply(400, { message: "Bad", code: 0 })));
-    await gateway([["MESSAGE_CREATE", message({ id: snowflake(Date.now()) })]]);
-    const missed = snowflake(Date.now() + 1);
-    posted.push(missed);
-    fake.invalidSession();
-    await until(() => fake.requested("GET", "/guilds/10/threads/active").length === 2, 15_000);
-    await until(() => fake.identifies === 2);
-    const live = snowflake(Date.now() + 2);
-    posted.push(live);
-    await gateway([["MESSAGE_CREATE", message({ id: live })]]);
-    await channel.stop();
-
-    // The next start, with the live message as the newest logged one: it reads from the new session's start.
-    listing = true;
-    const again = new DiscordChannel("discord", join(dir, "discord.env"), { botDir: dir, botName: "Pots", log: () => {} }, fake.api);
-    cleanup.push(() => again.stop());
-    const later = memorySink({ lastAlive: Date.now(), newest: { "discord:#20": `discord:#20/${live}` }, places: ["discord:#20"] });
-    await again.start(later.sink);
-    await again.backfill(later.sink);
-    expect(later.events.map((event) => event.id)).toContain(`history:${missed}:`);
-  });
-
-  it("keeps a new session's start when it comes while the first backfill lists the servers", { timeout: 30_000 }, async () => {
-    const { fake, channel, sink, events, gateway } = await connect({ lastAlive: Date.now() - 600_000, newest: { "discord:#20": "discord:#20/2000" }, places: ["discord:#20"] });
-    // #general as Discord lists it, with the newest message at the time of the listing.
-    const posted: string[] = [];
-    fake.route("GET", "/users/@me/guilds", () => [{ id: "10" }]);
-    fake.route("GET", "/guilds/10/channels", () => [{ ...textChannel("20", "general", 0, posted.at(-1) ?? "2000"), guild_id: "10" }]);
-    fake.route("GET", "/channels/20/threads/archived/public", () => ({ threads: [], members: [], has_more: false }));
-    fake.route("GET", "/channels/20/messages", (request) =>
-      posted
-        .filter((id) => BigInt(id) > BigInt(request.query.get("after")!))
-        .reverse()
-        .map((id) => message({ id, channel_type: undefined, guild_id: undefined })),
-    );
-    // The first backfill's listing waits until the test lets it go.
-    let release = () => {};
-    const held = new Promise<void>((resolve) => (release = resolve));
-    let first = true;
-    fake.route("GET", "/guilds/10/threads/active", async () => {
-      if (first) {
-        first = false;
-        await held;
-      }
-      return { threads: [], members: [] };
-    });
-    const startup = channel.backfill(sink);
-    await until(() => !first);
-    // Meanwhile a message comes while the gateway is away, and a new session starts.
-    const missed = snowflake(Date.now());
-    posted.push(missed);
-    fake.invalidSession();
-    await until(() => fake.identifies === 2, 15_000);
-    const live = snowflake(Date.now() + 1);
-    posted.push(live);
-    await gateway([["MESSAGE_CREATE", message({ id: live })]]);
-    release();
-    await startup;
-    await until(() => events.some((event) => event.id === `history:${missed}:`), 10_000);
-  });
-
-  it("starts a place whose backfill ended after its newest logged message, while the fallback stays for a server not listed", async () => {
-    const { fake, channel, sink, gateway, dir } = await connect({ lastAlive: Date.now() - 600_000, newest: { "discord:#20": "discord:#20/2000" }, places: ["discord:#20"] });
-    oneChannel(fake);
+  it("reads the other servers when one cannot be listed, and says that it did not find all places", async () => {
+    const { fake, channel, sink } = await connect({ places: ["discord:#20"] });
     fake.route("GET", "/users/@me/guilds", () => [{ id: "10" }, { id: "11" }]);
-    fake.route("GET", "/guilds/11/channels", () => new Reply(400, { message: "Bad", code: 0 }));
-    await channel.backfill(sink);
-    expect(JSON.parse(readFileSync(join(dir, "channels", "discord.json"), "utf8"))).toMatchObject({ recovering: {}, ended: ["20"] });
-    const live = snowflake(Date.now());
-    await gateway([["MESSAGE_CREATE", message({ id: live })]]);
-    await channel.stop();
-
-    const again = new DiscordChannel("discord", join(dir, "discord.env"), { botDir: dir, botName: "Pots", log: () => {} }, fake.api);
-    cleanup.push(() => again.stop());
-    const later = memorySink({ lastAlive: Date.now(), newest: { "discord:#20": `discord:#20/${live}` }, places: ["discord:#20"] });
-    await again.start(later.sink);
-    await again.backfill(later.sink);
-    expect(fake.requested("GET", "/channels/20/messages").map((request) => request.query.get("after"))).toEqual(["2000", live]);
+    fake.route("GET", "/guilds/10/channels", () => new Reply(400, { message: "Bad", code: 0 }));
+    fake.route("GET", "/guilds/11/channels", () => [{ ...textChannel("40", "other", 0, null), guild_id: "11" }]);
+    fake.route("GET", "/guilds/11/threads/active", () => ({ threads: [], members: [] }));
+    fake.route("GET", "/channels/40/threads/archived/public", () => ({ threads: [], members: [], has_more: false }));
+    const { missed, read, unread } = missedSince(Date.now());
+    await expect(channel.backfill(sink, missed)).rejects.toThrow(/server 10 could not be listed.*Bad/);
+    expect(read).toEqual(["discord:#40"]);
+    expect(Object.keys(unread)).toEqual(["discord:#20"]);
   });
 
-  it("writes nothing more once stopped, so a backfill still under way does not undo what the next start kept", async () => {
-    const { fake, channel, sink, dir } = await connect({ lastAlive: Date.now() - 600_000, newest: { "discord:#20": "discord:#20/2000" }, places: ["discord:#20"] });
-    const kept = () => JSON.parse(readFileSync(join(dir, "channels", "discord.json"), "utf8")).recovering;
-    oneChannel(fake);
-    // The first reading of #general waits until the test lets it go; the readings after the stop fail.
-    let release = () => {};
-    const held = new Promise<void>((resolve) => (release = resolve));
-    let first = true;
-    let stopped = false;
-    fake.route("GET", "/channels/20/messages", async () => {
-      if (first) {
-        first = false;
-        await held;
-        return [];
-      }
-      return stopped ? new Reply(400, { message: "Bad", code: 0 }) : [];
-    });
-    const old = channel.backfill(sink).catch(() => {});
-    await until(() => !first);
-    await channel.stop();
-    stopped = true;
-
-    const again = new DiscordChannel("discord", join(dir, "discord.env"), { botDir: dir, botName: "Pots", log: () => {} }, fake.api);
-    cleanup.push(() => again.stop());
-    const later = memorySink({ lastAlive: Date.now(), newest: { "discord:#20": "discord:#20/2000" }, places: ["discord:#20"] });
-    await again.start(later.sink);
-    await again.backfill(later.sink);
-    expect(kept()).toEqual({ 20: "2000" });
-    release();
-    await old;
-    expect(kept()).toEqual({ 20: "2000" });
+  it.each([
+    ["0.9.11", { recovering: { 20: snowflake(5_000_000_000_000) } }, {}],
+    ["0.9.12", { recovering: { 20: snowflake(5_000_000_000_000) }, fallback: snowflake(4_000_000_000_000), ended: ["21"] }, { since: 4_000_000_000_000 }],
+  ])("gives the starts that a home from %s kept, once", async (_, state, since) => {
+    const { channel, dir } = await connect();
+    expect(channel.savedStarts()).toBeUndefined();
+    mkdirSync(join(dir, "channels"));
+    writeFileSync(join(dir, "channels", "discord.json"), JSON.stringify(state));
+    const saved = channel.savedStarts()!;
+    expect(saved).toMatchObject({ starts: { "discord:#20": 5_000_000_000_000 }, ...since });
+    saved.forget();
+    expect(existsSync(join(dir, "channels", "discord.json"))).toBe(false);
   });
 
-  it("does not start when it cannot keep where the backfill starts", async () => {
-    const fake = await FakeDiscord.start();
-    const dir = mkdtempSync(join(tmpdir(), "pots-discord-"));
-    cleanup.push(async () => {
-      await fake.close();
-      rmSync(dir, { recursive: true, force: true });
-    });
-    writeFileSync(join(dir, "discord.env"), "DISCORD_BOT_TOKEN=test-token\n");
-    writeFileSync(join(dir, "channels"), "not a folder");
-    const channel = new DiscordChannel("discord", join(dir, "discord.env"), { botDir: dir, botName: "Pots", log: () => {} }, fake.api);
-    await expect(channel.start(memorySink({ lastAlive: Date.now() - 600_000 }).sink)).rejects.toThrow();
+  it("says that it is back with what it missed when Discord resumes the session, after it stored that", async () => {
+    const { fake, sink, events, changes } = await connect();
+    const receive = sink.receive;
+    sink.receive = async (id, raw) => {
+      await sleep(100);
+      return receive(id, raw);
+    };
+    const storedAtBack: number[] = [];
+    sink.connection = (change) => {
+      changes.push(change);
+      if (change.state === "back") storedAtBack.push(events.length);
+    };
+    fake.cut();
+    for (const id of ["601", "602"]) fake.dispatch("MESSAGE_CREATE", message({ id }));
+    await until(() => changes.length === 2);
+    expect(changes).toEqual([{ state: "dropped", reason: "the connection closed" }, { state: "back", replayed: true }]);
+    expect(storedAtBack).toEqual([2]);
+    expect(fake).toMatchObject({ identifies: 1, resumes: 1 });
   });
 
-  it("backfills every place from the old session's last event when a new session starts, also on the first run", { timeout: 20_000 }, async () => {
-    // The first run: no last time the gateway ran. What the log has does not matter for a new session.
-    const { fake, gateway } = await connect({ newest: { "discord:#20": "discord:#20/5" }, places: ["discord:#20"] });
-    oneChannel(fake);
-    const before = Date.now();
-    await gateway([["MESSAGE_CREATE", message({ id: "501" })]]);
-    const after = Date.now();
+  it("says that Discord did not send again what it missed when a new session starts", async () => {
+    const { fake, changes } = await connect();
     fake.invalidSession();
-    await until(() => fake.requested("GET", "/channels/20/messages").length === 1, 15_000);
+    await until(() => changes.length === 2);
+    expect(changes).toEqual([{ state: "dropped", reason: "the connection closed" }, { state: "back", replayed: false }]);
     expect(fake.identifies).toBe(2);
-    const start = timeOf(fake.requested("GET", "/channels/20/messages")[0]!.query.get("after")!);
-    expect(start).toBeGreaterThanOrEqual(before - 60_000);
-    expect(start).toBeLessThanOrEqual(after - 60_000);
+  });
+
+  it("says that it gave up, with Discord's reason, and still sends", async () => {
+    const { fake, channel, changes } = await connect();
+    fake.cut(4004);
+    await until(() => changes.length === 1);
+    expect(changes).toEqual([{ state: "gave up", reason: "Discord closed the connection with code 4004, AuthenticationFailed" }]);
+    await channel.stop();
+    await channel.send("discord:#20", "still here", "tool:1");
+    expect(fake.requested("POST", "/channels/20/messages")).toHaveLength(1);
+  });
+
+  it("does not say that it is back when the connection is lost again before what it missed is stored", async () => {
+    const { fake, sink, events, changes } = await connect();
+    const { receive } = sink;
+    const storing = Promise.withResolvers<void>();
+    sink.receive = async (id, raw) => {
+      await storing.promise;
+      return receive(id, raw);
+    };
+    fake.cut();
+    fake.dispatch("MESSAGE_CREATE", message({ id: "601" }));
+    await until(() => fake.resumes === 1);
+    fake.refusesHandshakes = Number.POSITIVE_INFINITY;
+    fake.cut();
+    await until(() => fake.open === 0 && changes.length === 2);
+    storing.resolve();
+    await until(() => events.length === 1);
+    await sleep(100);
+    expect(changes.map(({ state }) => state)).toEqual(["dropped", "dropped"]);
+    fake.refusesHandshakes = 0;
+    await until(() => changes.length === 3);
+    expect(changes.at(-1)).toEqual({ state: "back", replayed: true });
+  });
+
+  it("leaves no connection when its start failed", async () => {
+    const { fake, channel, sink } = await connect();
+    await channel.stop();
+    fake.refusesHandshakes = 1;
+    const before = fake.identifies;
+    await expect(channel.start(sink)).rejects.toThrow();
+    await channel.stop();
+    await sleep(1_500);
+    expect(fake.open).toBe(0);
+    expect(fake.identifies).toBe(before);
+  });
+
+  it("leaves no connection when it is stopped while it waits to connect again", async () => {
+    const { fake, channel, changes } = await connect();
+    fake.cut();
+    await until(() => changes.length === 1);
+    await channel.stop();
+    await sleep(900);
+    expect(fake.open).toBe(0);
+    expect(fake.resumes).toBe(0);
   });
 });
 
@@ -1056,10 +1071,8 @@ describe("Discord typing", () => {
     fake.route("POST", "/channels/\\d+/typing", () => undefined);
     expect(channel.working.every).toBe(8_000);
     expect(channel.working.stop).toBeUndefined();
-    // A message with no thread: its channel, looked up once.
     await channel.working.show("discord:#20/501");
     await channel.working.show("discord:#20/501");
-    // A message in a thread, and the thread itself: the thread.
     await channel.working.show("discord:#20/600/601");
     await channel.working.show("discord:#20/600");
     expect(fake.requested("POST", "/channels/\\d+/typing").map((request) => request.path)).toEqual([
@@ -1073,7 +1086,6 @@ describe("Discord typing", () => {
     await expect(channel.working.show("discord:#20/501")).rejects.toThrow("Missing Permissions");
   });
 
-  // Codex's review: discord.js waited out a 429 on typing, tried again and said it worked.
   it("fails at once on a rate limit, tries once, and never holds up a send", async () => {
     const { fake, channel } = await connect();
     let limited = 1;
@@ -1087,8 +1099,6 @@ describe("Discord typing", () => {
     expect(fake.requested("POST", "/channels/\\d+/typing")).toHaveLength(1);
   });
 
-  // Codex's review: a 429 on the lookup of an uncached message's thread was waited out on the client that sends, and
-  // the typing went out after the reply.
   it("looks up the thread on the typing client too: a rate limit there fails at once and holds up no send", async () => {
     const { fake, channel } = await connect();
     fake.route("GET", "/channels/501", () => new Reply(429, { message: "You are being rate limited.", retry_after: 3, global: false }, { "retry-after": "3", "x-ratelimit-scope": "user" }));
@@ -1113,7 +1123,6 @@ describe("Discord typing", () => {
     answer();
     await show;
     expect(fake.requested("POST", "/channels/\\d+/typing")).toHaveLength(0);
-    // Found now: the next show goes at once.
     await channel.working.show("discord:#20/501");
     expect(fake.requested("POST", "/channels/\\d+/typing").map((request) => request.path)).toEqual(["/channels/20/typing"]);
   });

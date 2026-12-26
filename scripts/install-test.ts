@@ -1,23 +1,13 @@
-// The package as a person gets it, from end to end. CI runs it on Linux, macOS and Windows (.github/workflows/ci.yml):
-// pack the package, install it globally from the tarball without our lockfile, make a bot with pots init and the fake
-// model of the tests (test/support/fake-model.ts, so no API key), run the gateway as a background service, send the bot
-// one message over its terminal channel and wait for its answer, and remove the service. The gateway must stop
-// cleanly: its output ends with "shutdown" and "bot stopped".
-//
-//   node scripts/install-test.ts               the service, as pots init installs it
-//   node scripts/install-test.ts --system      Linux: a system service (needs sudo)
-//   node scripts/install-test.ts --foreground  pots start in a child process instead of the service
-//
-// The service's gateway reads pi's models.json from ~/.pi/agent and keeps its bots in ~/.pots, as a person's does, so
-// the script writes there, and runs only where the CI variable is set. --foreground uses folders of its own and touches
-// nothing else on the computer: use it to try the script on your own.
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { askGatewayToStop } from "../src/cli/service.ts";
-import { startFakeModel } from "../test/support/fake-model.ts";
+import { coworker, startFakeModel } from "../test/support/fake-model.ts";
 
 const mode = process.argv[2] === "--system" ? "system" : process.argv[2] === "--foreground" ? "foreground" : "service";
 const windows = process.platform === "win32";
@@ -43,20 +33,18 @@ const potsHome = env.POTS_HOME ?? join(homedir(), ".pots");
 const piDir = env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
 const prefix = join(work, "global");
 const pots = windows ? join(prefix, "pots.cmd") : join(prefix, "bin", "pots");
-/** pots start, with --foreground. */
-let gateway: ChildProcess | undefined;
+let foregroundGateway: ChildProcess | undefined;
 let gatewayOutput = "";
 
-/** Run a command to its end, and show its output. Without blocking: the fake model answers from this process. */
 function run(command: string, args: readonly string[], options: { cwd?: string; quiet?: boolean } = {}): Promise<{ code: number | null; out: string }> {
   if (!options.quiet) console.log(`\n$ ${command} ${args.join(" ")}`);
   return new Promise((resolve, reject) => {
-    // npm and the pots command are .cmd files on Windows, which only a shell runs. No argument to them needs quoting.
-    // Only a path is quoted: cmd starts a quoted batch name without its extension ("npm") with %~dp0 set to the
-    // current folder, so npm.cmd looks for npm-cli.js in the wrong place.
+    // npm and the pots command are .cmd files on Windows, which only a shell runs: https://nodejs.org/api/child_process.html#spawning-bat-and-cmd-files-on-windows
     const shell = windows && !command.endsWith(".exe");
     const quoted = shell && /[\\/]/.test(command) ? `"${command}"` : command;
-    const child = spawn(quoted, args, { env, cwd: options.cwd ?? work, shell });
+    if (shell && args.some((arg) => arg.includes('"'))) return reject(new Error(`cmd.exe would split an argument with a double quote: ${args.join(" ")}`));
+    const words = shell ? args.map((arg) => (/[\s&|<>^]/.test(arg) ? `"${arg}"` : arg)) : args;
+    const child = spawn(quoted, words, { env, cwd: options.cwd ?? work, shell });
     let out = "";
     const show = (chunk: Buffer) => {
       out += chunk.toString("utf8");
@@ -69,7 +57,6 @@ function run(command: string, args: readonly string[], options: { cwd?: string; 
   });
 }
 
-/** Run a command that must succeed; its output. */
 async function must(command: string, args: readonly string[], options: { cwd?: string } = {}): Promise<string> {
   const { code, out } = await run(command, args, options);
   if (code !== 0) await failWithLogs(`${basename(command)} ${args.join(" ")} exited with ${code}`);
@@ -78,18 +65,17 @@ async function must(command: string, args: readonly string[], options: { cwd?: s
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// ---- Pack and install, as a person gets it ----
-
 await must("npm", ["pack", "--pack-destination", work], { cwd: repo });
 const tarball = readdirSync(work).find((file) => file.endsWith(".tgz"));
 if (!tarball) fail(`npm pack wrote no tarball to ${work}`);
-// Globally, without our lockfile: a dependency's own loose range can pull in a version we never tested.
 await must("npm", ["install", "--global", "--prefix", prefix, "--no-audit", "--no-fund", join(work, tarball)]);
 await must(pots, ["--version"]);
 
-// ---- A bot with the fake model ----
-
-const model = await startFakeModel();
+const model = await startFakeModel((request) => {
+  const last = request.messages.at(-1);
+  const command = last?.role === "user" ? /please run: (.+)$/m.exec(last.content)?.[1] : undefined;
+  return command ? { call: { name: "bash", arguments: { command } } } : coworker(request);
+});
 const models = join(piDir, "models.json");
 if (existsSync(models)) fail(`${models} is there already; this needs a computer without pi's settings`);
 mkdirSync(piDir, { recursive: true });
@@ -101,25 +87,22 @@ const dir = /^Created (.+)$/m.exec(created)?.[1]?.trim();
 if (!dir) fail("pots init did not say which folder it made");
 const bot = basename(dir);
 
-// ---- The gateway: the service, or pots start ----
-
 if (mode === "foreground") {
   console.log(`\n$ ${pots} start (in the background)`);
-  gateway = spawn(windows ? `"${pots}"` : pots, ["start"], { env, cwd: work, shell: windows });
-  gateway.stdout!.on("data", (chunk: Buffer) => (gatewayOutput += chunk.toString("utf8")));
-  gateway.stderr!.on("data", (chunk: Buffer) => process.stderr.write(chunk));
+  foregroundGateway = spawn(windows ? `"${pots}"` : pots, ["start"], { env, cwd: work, shell: windows });
+  foregroundGateway.stdout!.on("data", (chunk: Buffer) => (gatewayOutput += chunk.toString("utf8")));
+  foregroundGateway.stderr!.on("data", (chunk: Buffer) => process.stderr.write(chunk));
 } else {
   await must(pots, ["service", "install", ...(mode === "system" ? ["--system"] : [])]);
 }
 
-/** The gateway's output: from pots start, the log file of launchd and Task Scheduler, or the journal of systemd. */
 async function gatewayLog(): Promise<string> {
   if (mode === "foreground") return gatewayOutput;
   if (process.platform !== "linux") {
     const file = join(potsHome, "logs", "gateway.log");
     return existsSync(file) ? readFileSync(file, "utf8") : "";
   }
-  // As root, --user-unit would look for root's own user units; match the runner's user unit by its fields instead.
+  // --user-unit adds a _UID match of its own: https://www.freedesktop.org/software/systemd/man/latest/journalctl.html#--user-unit=
   const unit = mode === "system" ? ["--unit", "pots.service"] : [`_SYSTEMD_USER_UNIT=pots.service`, `_UID=${process.getuid!()}`];
   return (await run("sudo", ["journalctl", "--no-pager", "-o", "cat", ...unit], { quiet: true })).out;
 }
@@ -133,7 +116,6 @@ async function failWithLogs(message: string): Promise<never> {
   fail(message);
 }
 
-/** Wait until pots status says the bot runs. */
 async function waitForBot(): Promise<void> {
   const deadline = Date.now() + 120_000;
   let status = "";
@@ -143,7 +125,7 @@ async function waitForBot(): Promise<void> {
       console.log(`\n$ ${pots} status\n${status}`);
       return;
     }
-    if (gateway && gateway.exitCode !== null) break;
+    if (foregroundGateway && foregroundGateway.exitCode !== null) break;
     await pause(1_000);
   }
   await failWithLogs(`the bot did not start within 2 minutes:\n${status}`);
@@ -151,25 +133,140 @@ async function waitForBot(): Promise<void> {
 
 await waitForBot();
 
-// ---- One message and its answer, over the terminal channel ----
-
 const answer = await must(pots, ["chat", "--bot", bot, "-m", "hello", "--timeout", "120"]);
 if (!answer.includes("CI: ack: [wake] DM")) await failWithLogs("the bot's answer did not come back in pots chat");
 
-// ---- Stop: remove the service, or stop pots start as the service would ----
+async function startedVersions(): Promise<string[]> {
+  return (await gatewayLog()).split("\n").flatMap((line) => {
+    try {
+      const parsed = JSON.parse(line) as { message?: string; version?: string };
+      return parsed.message === "started" && parsed.version ? [parsed.version] : [];
+    } catch {
+      return [];
+    }
+  });
+}
 
-if (gateway) {
-  // On Windows the child is the shell that runs pots.cmd; the gateway's own process ID is in its pid file.
+async function repack(version: string): Promise<string> {
+  const dir = join(work, `v${version}`);
+  mkdirSync(dir, { recursive: true });
+  const systemTar = windows ? join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe") : "tar";
+  await must(systemTar, ["-xzf", join(work, tarball!), "-C", dir]);
+  const manifest = join(dir, "package", "package.json");
+  writeFileSync(manifest, JSON.stringify({ ...(JSON.parse(readFileSync(manifest, "utf8")) as object), version }, null, 2));
+  await must("npm", ["pack", "--ignore-scripts", "--pack-destination", dir, join(dir, "package")]);
+  return join(dir, `pi-durable-bot-${version}.tgz`);
+}
+
+const published = new Map<string, Buffer>();
+const registry = createServer((request, response) => {
+  const url = request.url ?? "/";
+  const base = `http://${request.headers.host}`;
+  const file = /^\/tarballs\/(.+)\.tgz$/.exec(url)?.[1];
+  if (file) return void response.end(published.get(file));
+  if (url !== "/pi-durable-bot") return void response.writeHead(302, { location: `https://registry.npmjs.org${url}` }).end();
+  const manifest = JSON.parse(readFileSync(join(repo, "package.json"), "utf8")) as object;
+  const versions = Object.fromEntries(
+    [...published].map(([version, tgz]) => [version, { ...manifest, version, dist: { tarball: `${base}/tarballs/${version}.tgz`, integrity: `sha512-${createHash("sha512").update(tgz).digest("base64")}` } }]),
+  );
+  response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ name: "pi-durable-bot", "dist-tags": { latest: [...published.keys()].at(-1) }, versions }));
+});
+
+async function publish(version: string): Promise<{ npm_config_registry: string; npm_config_prefix: string }> {
+  published.set(version, readFileSync(await repack(version)));
+  if (!registry.listening) await new Promise<void>((resolve) => registry.listen(0, "127.0.0.1", resolve));
+  return { npm_config_registry: `http://127.0.0.1:${(registry.address() as AddressInfo).port}/`, npm_config_prefix: prefix };
+}
+
+const inBash = (file: string) => (/\s/.test(file) ? `'${file.replaceAll("\\", "/")}'` : file.replaceAll("\\", "/"));
+
+async function personUpdates(version: string): Promise<void> {
+  Object.assign(env, await publish(version));
+  const said = await must(pots, ["update", version]);
+  delete env.npm_config_registry;
+  delete env.npm_config_prefix;
+  if (!said.includes(`The gateway runs Pots ${version}.`)) await failWithLogs(`pots update ${version} did not say that the gateway runs it`);
+  await waitForBot();
+}
+
+const globalFolder = join(prefix, ...(windows ? [] : ["lib"]), "node_modules");
+const stages = () => readdirSync(globalFolder).filter((name) => name.startsWith(".pots-update-"));
+
+async function updateBreaksOff(version: string, running: string): Promise<void> {
+  const settings = await publish(version);
+  console.log(`\n$ ${pots} update ${version}   (killed while npm unpacks)`);
+  const child = spawn(windows ? `"${pots}"` : pots, ["update", version], { env: { ...env, ...settings }, cwd: work, shell: windows, detached: !windows, stdio: "inherit" });
+  const ended = new Promise((resolve) => child.once("exit", resolve));
+  const unpacking = () => stages().some((name) => existsSync(join(globalFolder, name, ...(windows ? [] : ["lib"]), "node_modules", "pi-durable-bot", "node_modules")));
+  while (!unpacking()) {
+    if (child.exitCode !== null) await failWithLogs(`pots update ${version} ended before npm unpacked anything`);
+    await pause(50);
+  }
+  if (windows) spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"]);
+  else process.kill(-child.pid!, "SIGKILL");
+  await ended;
+  const says = (await must(pots, ["--version"])).trim();
+  if (says !== `pots v${running}`) await failWithLogs(`after an update broke off, pots says ${says}, not ${running}`);
+  await must(pots, ["service", "restart"]);
+  await waitForBot();
+}
+
+async function potsUpdate(version: string): Promise<string> {
+  const settings = Object.entries(await publish(version)).map(([name, value]) => `${name}=${inBash(value)}`);
+  return `${settings.join(" ")} pots update ${version}`;
+}
+
+async function npmAndServiceInstall(version: string): Promise<string> {
+  return `npm install --global --prefix ${inBash(prefix)} --no-audit --no-fund ${inBash(await repack(version))} && pots service install${mode === "system" ? " --system" : ""}`;
+}
+
+async function updatesItself(version: string, command: string): Promise<void> {
+  const asked = model.requests.length;
+  const starts = (await startedVersions()).length;
+  await run(pots, ["chat", "--bot", bot, "-m", `please run: ${command}`, "--timeout", "20"]);
+  const deadline = Date.now() + 240_000;
+  while (!(await startedVersions()).slice(starts).includes(version)) {
+    if (Date.now() > deadline) await failWithLogs(`after the bot ran ${command}, no gateway of Pots ${version} started`);
+    await pause(1_000);
+  }
+  await waitForBot();
+  const status = await must(pots, ["status"]);
+  if (!/^service: installed/m.test(status)) await failWithLogs(`the service is not installed after the bot ran ${command}`);
+  const told = () => model.requests.slice(asked).some((request) => request.messages.some((message) => message.role === "tool" && message.content.includes("was interrupted")));
+  const toldBy = Date.now() + 60_000;
+  while (!told()) {
+    if (Date.now() > toldBy) await failWithLogs(`the bot was not told that the restart cut its command ${command}`);
+    await pause(500);
+  }
+  if (process.platform !== "linux" && !readFileSync(join(potsHome, "logs", "service.log"), "utf8").includes(`Pots ${version} runs as process`))
+    await failWithLogs(`logs/service.log does not say that Pots ${version} runs`);
+  const again = await must(pots, ["chat", "--bot", bot, "-m", "hello again", "--timeout", "120"]);
+  if (!again.includes("CI: ack: [wake] DM")) await failWithLogs(`the bot did not answer after it ran ${command}`);
+}
+
+if (!foregroundGateway) {
+  const [major, minor, patch] = (JSON.parse(readFileSync(join(repo, "package.json"), "utf8")) as { version: string }).version.split(/[.-]/).map(Number);
+  const next = (step: number) => `${major}.${minor}.${patch! + step}`;
+  await personUpdates(next(1));
+  await updatesItself(next(2), await potsUpdate(next(2)));
+  await updatesItself(next(3), await npmAndServiceInstall(next(3)));
+  await updateBreaksOff(next(4), next(3));
+  await personUpdates(next(4));
+  if (stages().length > 0) await failWithLogs(`the updates left ${stages().join(", ")}`);
+  registry.close();
+}
+
+if (foregroundGateway) {
+  // With shell, the child on Windows is cmd.exe, not the gateway: https://nodejs.org/api/child_process.html#default-windows-shell
   if (windows) {
     const pid = Number(readFileSync(join(potsHome, "gateway.pid"), "utf8"));
     if (!(await askGatewayToStop(pid))) await failWithLogs("the gateway did not take the stop request");
-  } else gateway.kill("SIGTERM");
-  await new Promise((resolve) => gateway!.once("exit", resolve));
+  } else foregroundGateway.kill("SIGTERM");
+  await new Promise((resolve) => foregroundGateway!.once("exit", resolve));
 } else {
   await must(pots, ["service", "uninstall"]);
 }
 
-/** Whether the gateway's last run ended cleanly: after its last "started", a "shutdown" and the bot's "bot stopped". */
 async function stoppedCleanly(): Promise<boolean> {
   const lines = (await gatewayLog()).split("\n").flatMap((line) => {
     try {
@@ -192,6 +289,5 @@ const status = await must(pots, ["status"]);
 if (!/^gateway: not running$/m.test(status) || !/^service: not installed$/m.test(status)) await failWithLogs("the gateway or the service is still there");
 
 await model.close();
-// So that the next run, such as the one with --system, finds the computer as this one did.
 rmSync(models);
 console.log(`\nOK: installed, ran as ${mode === "foreground" ? "pots start" : mode === "system" ? "a system service" : "a service"}, answered, and stopped cleanly.`);

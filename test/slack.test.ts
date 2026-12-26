@@ -1,15 +1,15 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createChannel, type SlackRequests } from "../src/channels/slack/index.ts";
-import { GatewaySlackAdapter } from "../src/channels/slack/sdk.ts";
-import type { ChannelAdapter, ChannelSink, FormOpening, Happening } from "../src/core/channel.ts";
+import { GatewaySlackAdapter, SEND_EVENT_TYPE } from "../src/channels/slack/sdk.ts";
+import { type ChannelAdapter, type ChannelSink, type ConnectionChange, type FormOpening, type Happening, NotSent } from "../src/core/channel.ts";
 import { APP_TOKEN, BOT, BOT_TOKEN, FakeSlack, type SlackMessage, VERIFICATION_TOKEN } from "./support/slack.ts";
-
-// The Slack channel against a fake Slack on this computer (test/support/slack.ts): its Web API, Socket Mode and file
-// host, so the Chat SDK's Slack client connects for real. Events are shaped as Slack's docs show them.
+import { trackPresses } from "./support/buttons.ts";
+import { WAIT_MS } from "./support/limits.ts";
+import { missedSince } from "./support/missed.ts";
 
 const ALICE = { id: "U0ALICE", team_id: "T0LAB", name: "alice", real_name: "Alice Smith", is_bot: false, profile: { display_name: "Alice", real_name: "Alice Smith" } };
 const BOB = { id: "U0BOB", team_id: "T0LAB", name: "bob", real_name: "Bob Jones", is_bot: false, profile: { display_name: "", real_name: "Bob Jones" } };
@@ -19,15 +19,10 @@ const DM = { id: "D0ALICE", is_im: true, user: ALICE.id, created: 1793000000 };
 const GROUP = { id: "G0GROUP", name: "mpdm-alice--bob--pots-1", is_mpim: true, is_private: true, is_member: true, created: 1793000000 };
 const TS = "1793080260.000100";
 
-/** A message event as Slack sends it for message.channels. */
 function message(fields: Record<string, unknown> = {}) {
   return { type: "message", channel: GENERAL.id, user: ALICE.id, text: "hello", ts: TS, event_ts: TS, channel_type: "channel", team: "T0LAB", ...fields };
 }
 
-/**
- * What the gateway keeps for forms: the stored forms by name, and the openings by ID. A test gives the same one to a
- * channel made after a restart.
- */
 interface FormStore {
   forms: Map<string, Record<string, unknown>>;
   openings: Map<string, FormOpening>;
@@ -35,35 +30,35 @@ interface FormStore {
 
 const formStore = (): FormStore => ({ forms: new Map(), openings: new Map() });
 
-/** A sink like the gateway's: it drops a known event ID, and keeps raws as JSON, as the inbox does. */
-/** fail: the receive of this event ID fails while it returns true. newest: the newest logged message of each place. */
 function memorySink(
-  options: { lastAlive?: number; newest?: Record<string, string>; threads?: Record<string, string[]>; fail?: (id: string) => boolean; store?: FormStore; sending?: (place: string) => void } = {},
+  options: { threads?: Record<string, string[]>; fail?: (id: string) => boolean; store?: FormStore; sending?: (place: string) => void } = {},
 ) {
   const events: { id: string; raw: any }[] = [];
   const logs: string[] = [];
+  const changes: ConnectionChange[] = [];
   const store = options.store ?? formStore();
   const sink: ChannelSink = {
     receive: async (id, raw) => {
       if (options.fail?.(id)) throw new Error("database is locked");
       if (!events.some((event) => event.id === id)) events.push({ id, raw: JSON.parse(JSON.stringify(raw)) });
     },
-    newestMessage: async (place) => options.newest?.[place],
+    store: (id, raw) => sink.receive(id, raw) as Promise<void>,
+    connection: (change) => void changes.push(change),
+    firstStart: true,
     logged: async () => [],
     sending: async (place) => options.sending?.(place),
     threads: async (place) => options.threads?.[place] ?? [],
-    places: async () => Object.keys(options.newest ?? {}),
-    lastAlive: () => options.lastAlive,
+    places: async () => [],
     form: async (name) => structuredClone(store.forms.get(name)),
     formOpened: async (id, opening) => void store.openings.set(id, structuredClone(opening)),
     formOpening: async (id) => structuredClone(store.openings.get(id)),
     log: (text, data) => logs.push(`${text} ${JSON.stringify(data ?? {})}`),
   };
-  return { sink, events, logs, store };
+  return { sink, events, logs, store, changes };
 }
 
-async function until(check: () => boolean, ms = 5000): Promise<void> {
-  for (const end = Date.now() + ms; !check(); await sleep(10)) {
+async function until(check: () => boolean): Promise<void> {
+  for (const end = Date.now() + WAIT_MS; !check(); await sleep(10)) {
     if (Date.now() > end) throw new Error("timed out");
   }
 }
@@ -75,8 +70,6 @@ afterEach(async () => {
   cleanup = [];
 });
 
-/** A fake Slack with the workspace Lab: #general, a DM with Alice and a group DM; and a channel for it, not started. */
-/** requests: the channel's retries and request timeout, by default its own. */
 async function setUp(requests?: SlackRequests) {
   const fake = await FakeSlack.start();
   for (const conversation of [GENERAL, DM, GROUP]) fake.conversations.set(conversation.id, conversation);
@@ -92,21 +85,18 @@ async function setUp(requests?: SlackRequests) {
   return { fake, channel, dir };
 }
 
-/** A started channel on the fake Slack, and the sink it stores into. */
 async function connect(options: Parameters<typeof memorySink>[0] = {}, requests?: SlackRequests) {
   const { fake, channel, dir } = await setUp(requests);
-  const { sink, events, logs, store } = memorySink(options);
+  const { sink, events, logs, store, changes } = memorySink(options);
   await channel.start(sink);
-  /** Send events over the socket and wait until the channel stored `stored` more of them. */
   const deliver = async (sent: Record<string, unknown>[], stored = sent.length) => {
     const before = events.length;
     for (const event of sent) fake.event(event);
     await until(() => events.length >= before + stored);
     return events.slice(before);
   };
-  /** One event over the socket, translated. */
   const receive = async (event: Record<string, unknown>): Promise<Happening[]> => channel.translate((await deliver([event]))[0]!.raw);
-  return { fake, channel, sink, events, logs, deliver, receive, dir, store };
+  return { fake, channel, sink, events, logs, deliver, receive, dir, store, changes };
 }
 
 describe("receiving", () => {
@@ -136,6 +126,35 @@ describe("receiving", () => {
     expect(JSON.stringify(events)).not.toContain(VERIFICATION_TOKEN);
   });
 
+  it("gives an event it has no word for by Slack's name for it, also where the event names a channel and a person by an object", async () => {
+    const { receive } = await connect();
+    const renamed = { type: "channel_rename", channel: { id: GENERAL.id, name: "everyone", created: 1360782804 }, event_ts: TS };
+    expect(await receive(renamed)).toMatchObject([{ kind: "other", place: { address: `slack:#${GENERAL.id}` }, fromMe: false, text: "channel_rename", raw: renamed }]);
+    const joined = { type: "team_join", user: { id: BOB.id, name: "bob" }, event_ts: TS };
+    expect(await receive(joined)).toMatchObject([{ kind: "other", person: { address: `slack:@${BOB.id}` }, text: "team_join" }]);
+    const shared = { type: "file_shared", channel_id: GENERAL.id, file_id: "F1", user_id: ALICE.id, file: { id: "F1" }, event_ts: TS };
+    expect(await receive(shared)).toMatchObject([{ kind: "other", place: { address: `slack:#${GENERAL.id}` }, person: { address: `slack:@${ALICE.id}` }, text: "file_shared" }]);
+  });
+
+  it("marks the message that a pin's event has as its author's, so the log can cut the text of someone who may not wake the bot", async () => {
+    const { receive } = await connect();
+    const pinned = (author: string) => ({ type: "message", user: author, text: "the plan", ts: TS, permalink: "https://lab.slack.com/archives/C0GENERAL/p1793080260000100" });
+    const unpinned = (author: string) => ({ type: "pin_removed", user: ALICE.id, channel_id: GENERAL.id, item: { type: "message", channel: GENERAL.id, created: 1793080262, message: pinned(author) }, has_pins: false, event_ts: TS });
+    const [ofBob] = await receive(unpinned(BOB.id));
+    expect(ofBob).toMatchObject({ kind: "other", person: { address: "slack:@U0ALICE" }, place: { address: "slack:#C0GENERAL" }, text: "pin_removed", raw: unpinned(BOB.id) });
+    expect(ofBob!.nested).toEqual({ person: "slack:@U0BOB", raw: { ...unpinned(BOB.id), item: { ...unpinned(BOB.id).item, message: { user: BOB.id, ts: TS } } } });
+    expect((await receive(unpinned(BOT.user_id)))[0]!.nested).toBeUndefined();
+  });
+
+  it("stores an event that comes with no event ID", async () => {
+    const { fake, events, channel } = await connect();
+    const event = { type: "team_rename", name: "Lab 2", event_ts: TS };
+    fake.send("events_api", { type: "event_callback", team_id: "T0LAB", event });
+    await until(() => events.length === 1);
+    expect(events[0]!.id).toMatch(/^events_api:[0-9a-f]{32}$/);
+    expect(await channel.translate(events[0]!.raw)).toMatchObject([{ kind: "other", fromMe: false, text: "team_rename", raw: event }]);
+  });
+
   it("does not ack an event it could not store, so Slack sends it again, and stores it then", async () => {
     let failures = 1;
     const { fake, events, logs } = await connect({ fail: (id) => id === "Ev0TEST0002" && failures-- > 0 });
@@ -146,7 +165,6 @@ describe("receiving", () => {
     await sleep(100);
     expect(fake.acked(second.envelope_id)).toBe(false);
     expect(logs).toEqual([expect.stringMatching(/^event not stored, Slack will deliver it again .*database is locked/)]);
-    // Slack sends it again in a new envelope, with the same event ID.
     const again = fake.event(message({ ts: "1793080261.000100", text: "second" }), { event_id: second.event_id, retry_attempt: 1 });
     await until(() => fake.acked(again.envelope_id));
     expect(events.map((event) => event.id)).toEqual([first.event_id, third.event_id, second.event_id]);
@@ -192,7 +210,6 @@ describe("receiving", () => {
   });
 });
 
-/** A Slack modal as the bot stores it with pots form add, with its own private_metadata. */
 const VIEW = {
   type: "modal",
   callback_id: "deploy",
@@ -220,7 +237,6 @@ const VIEW = {
 
 let triggers = 0;
 
-/** A block_actions payload as Slack sends it for a button on the bot's message in #general. */
 function click(actions: Record<string, unknown>[]) {
   return {
     type: "block_actions",
@@ -250,6 +266,29 @@ const button = (action_id: string, label: string, value?: string) => ({
 });
 
 describe("buttons and forms", () => {
+  it("acks both single-use clicks and changes only the first answer, leaving the question and other controls", async () => {
+    const { fake, channel, events, sink } = await connect();
+    const presses = trackPresses(sink);
+    const test = button("once:deploy:test", "Test", "test");
+    const prod = button("once:deploy:prod", "Prod");
+    const more = button("details", "Details");
+    const question = { type: "section", text: { type: "plain_text", text: "Where to?" } };
+    const blocks = [{ ...question, accessory: prod }, { type: "actions", elements: [test, more] }];
+    const original = fake.post(GENERAL.id, { ts: TS, text: "Where to?", blocks });
+    const send = (choice: typeof test) => fake.send("interactive", { ...click([choice]), message: original });
+    const first = send(test);
+    const second = send(prod);
+    await until(() => fake.acked(first) && fake.acked(second) && fake.called("chat.update").length === 1);
+    expect(presses).toEqual([`slack:#C0GENERAL/${TS}`, `slack:#C0GENERAL/${TS}`]);
+    expect(events).toHaveLength(2);
+    const update = fake.called("chat.update")[0]!.params;
+    expect(update).toMatchObject({ channel: GENERAL.id, ts: TS, text: "Where to?" });
+    expect(JSON.parse(update.blocks!)).toEqual([question, { type: "actions", elements: [more] },
+      { type: "context", elements: [{ type: "plain_text", text: "✓ Test —" }, { type: "mrkdwn", text: "<@U0ALICE>" }] },
+    ]);
+    expect(await channel.translate(events[0]!.raw)).toMatchObject([{ text: 'clicked button "Test" (action_id deploy:test, value test)', raw: { actions: [test] } }]);
+  });
+
   it("says which button was clicked or what was chosen in a menu, and opens no form", async () => {
     const { fake, channel, events } = await connect();
     const sent = fake.send("interactive", click([button("deploy:test", "Test environment", "test")]));
@@ -275,10 +314,8 @@ describe("buttons and forms", () => {
 
   it("gives a click on an ephemeral message its message from the container, and makes no event of an external select's options request", async () => {
     const { fake, channel, events } = await connect();
-    // Slack sends no message with a click on an ephemeral message, and keeps no such message in the history.
     const { message: _message, ...ephemeral } = click([button("deploy:test", "Test environment", "test")]);
     const clicked = fake.send("interactive", { ...ephemeral, container: { type: "message", message_ts: "1793080299.000300", channel_id: GENERAL.id, is_ephemeral: true } });
-    // Slack asks for the options of an external select as the person types, and wants them in the ack.
     const typed = fake.send("interactive", {
       type: "block_suggestion",
       user: { id: ALICE.id, username: "alice", team_id: "T0LAB" },
@@ -312,7 +349,6 @@ describe("buttons and forms", () => {
     const { private_metadata: own, ...rest } = VIEW;
     const view = JSON.parse(open.params.view!);
     expect(view).toEqual({ ...rest, private_metadata: expect.stringMatching(/^pots-form:/) });
-    // The opening is kept before the form opens, under the ID in private_metadata, with the view's own value.
     const id = view.private_metadata.slice("pots-form:".length);
     expect(store.openings.get(id)).toEqual({
       form: "deploy",
@@ -323,12 +359,10 @@ describe("buttons and forms", () => {
       data: { action_id: "form:deploy:prod", label: "Fill in", private_metadata: own },
     });
     expect(events[0]!.raw.form).toEqual({ name: "deploy", extra: "prod", action_id: "form:deploy:prod", opened: id });
-    // The click itself is only logged; the submission is what wakes the bot.
     expect(await channel.translate(events[0]!.raw)).toMatchObject([
       { kind: "form_opened", message: `slack:#C0GENERAL/${TS}`, text: 'opened form deploy for them: clicked button "Fill in" (action_id form:deploy:prod)' },
     ]);
 
-    // The gateway restarts while the form is open: a new channel, with what the gateway keeps.
     await channel.stop();
     const again = createChannel({ id: "slack", type: "slack", secrets: join(dir, "slack.env") }, { botDir: dir, botName: "Pots", log: () => {} }, fake.api);
     cleanup.push(() => again.stop());
@@ -360,7 +394,6 @@ describe("buttons and forms", () => {
       is_enterprise_install: false,
     });
     await until(() => fake.acked(submitted));
-    // The ack has no response_action, so Slack closes the form.
     expect(fake.acks.find((ack) => ack.envelope_id === submitted)!.payload ?? {}).toEqual({});
     expect(after.events[0]!.raw.opening).toEqual(store.openings.get(id));
     expect(await again.translate(after.events[0]!.raw)).toEqual([
@@ -428,7 +461,6 @@ describe("translate", () => {
     expect(happening).toEqual({
       kind: "message",
       at: 1793080260_000,
-      // Slack's channel has no description: an empty one, so the log drops one it had.
       place: { address: "slack:#C0GENERAL", kind: "channel", name: "general", description: "" },
       message: `slack:#C0GENERAL/${TS}`,
       person: { address: "slack:@U0ALICE", name: "Alice", realName: "Alice Smith", bot: false },
@@ -438,10 +470,8 @@ describe("translate", () => {
       mentions: ["slack:@UBOT", "slack:@U0BOB"],
       raw: message({ text: "hi <@UBOT> and <@U0BOB|bob>, *today*" }),
     });
-    // The text is Markdown, as on the other channels: a link keeps its URL, and a numbered list and code stay.
     const [formatted] = await receive(message({ ts: "1793080261.000100", text: "See <https://example.com/plan|the plan>\n1. first\n2. second\n```\nnpm test\n```" }));
     expect(formatted!.text).toBe("See [the plan](https://example.com/plan)\n\n1. first\n2. second\n\n```\nnpm test\n```");
-    // A mention in the message's blocks counts too, and a person Slack does not know keeps their ID as the name.
     const [blocks] = await receive(
       message({
         ts: "1793080261.000100",
@@ -451,7 +481,6 @@ describe("translate", () => {
       }),
     );
     expect(blocks).toMatchObject({ person: { address: "slack:@U0GONE" }, mentionsMe: false, mentions: ["slack:@U0BOB"] });
-    // Slack also sends app_mention for a message that mentions the bot. It is the same message.
     expect(await receive({ type: "app_mention", user: ALICE.id, text: "<@UBOT> look", ts: "1793080262.000100", channel: GENERAL.id, event_ts: "1793080262.000100" })).toMatchObject([
       { kind: "message", message: "slack:#C0GENERAL/1793080262.000100", mentionsMe: true, text: "@Pots look" },
     ]);
@@ -469,19 +498,15 @@ describe("translate", () => {
       person: { address: "slack:@U0BOB", name: "Bob Jones", realName: "Bob Jones" },
       text: "in the thread",
     });
-    // Once a thread has replies, Slack gives its first message the thread's ts: the thread is the message itself.
     expect(await receive(message({ ts: TS, thread_ts: TS, reply_count: 1, latest_reply: "1793080261.000100" }))).toMatchObject([
       { message: `slack:#C0GENERAL/${TS}`, thread: `slack:#C0GENERAL/${TS}` },
     ]);
-    // A message with no replies has no thread.
     const [alone] = await receive(message({ ts: "1793080262.000100" }));
     expect(alone!.thread).toBeUndefined();
   });
 
   it("marks a reply sent with Also send to channel, as the place shows it too", async () => {
     const { receive } = await connect();
-    // Slack gives such a reply the thread's first message, whole: cut to its author, time and thread for a log that keeps
-    // no copy of its author's words, and not at all when it is the bot's own.
     const root = { type: "message", user: ALICE.id, text: "the plan", ts: TS, thread_ts: TS, reply_count: 1, team: "T0LAB" };
     const broadcast = message({ ts: "1793080261.000100", event_ts: "1793080261.000100", subtype: "thread_broadcast", thread_ts: TS, user: BOB.id, text: "for everyone", root });
     const [shown] = await receive(broadcast);
@@ -490,7 +515,6 @@ describe("translate", () => {
     const [reply] = await receive(message({ ts: "1793080262.000100", event_ts: "1793080262.000100", thread_ts: TS, user: BOB.id, text: "only here" }));
     expect(reply!.alsoInPlace).toBeUndefined();
     expect(reply!.nested).toBeUndefined();
-    // Its delete gives the reply as it was, with the thread's first message: cut the same way.
     const [deleted] = await receive({ type: "message", subtype: "message_deleted", channel: GENERAL.id, ts: "1793080264.000100", event_ts: "1793080264.000100", deleted_ts: "1793080261.000100", previous_message: broadcast });
     expect(deleted).toMatchObject({ kind: "delete", person: { address: "slack:@U0BOB" } });
     expect(deleted!.nested).toEqual({ person: "slack:@U0ALICE", raw: { ...(deleted!.raw as object), previous_message: { ...broadcast, root: { user: ALICE.id, ts: TS, thread_ts: TS } } } });
@@ -504,9 +528,7 @@ describe("translate", () => {
     fake.conversations.set("C0PLAN", { ...GENERAL, id: "C0PLAN", name: "plan", purpose: { value: "Where we plan releases" }, topic: { value: "v2 on Friday" } });
     fake.conversations.set("C0TOPIC", { ...GENERAL, id: "C0TOPIC", name: "topic", purpose: { value: "" }, topic: { value: "v2 on Friday" } });
     expect(await receive(message({ channel: "C0PLAN", text: "hi" }))).toMatchObject([{ place: { name: "plan", description: "Where we plan releases" }, person: { bot: false } }]);
-    // Without a description, its topic.
     expect(await receive(message({ channel: "C0TOPIC", ts: "1793080261.000100", text: "hi" }))).toMatchObject([{ place: { description: "v2 on Friday" } }]);
-    // A DM has none.
     const [dm] = await receive(message({ channel: DM.id, channel_type: "im", ts: "1793080262.000100" }));
     expect(dm!.place).toEqual({ address: "slack:#D0ALICE", kind: "dm", name: "Alice" });
     fake.users.set("U0HELPER", { ...BOB, id: "U0HELPER", name: "helper", real_name: "Helper", is_bot: true, profile: { display_name: "Helper", real_name: "Helper" } });
@@ -537,8 +559,6 @@ describe("translate", () => {
       previous_message: card,
     };
     expect(await receive(changed)).toMatchObject([{ kind: "edit", message: `slack:#C0GENERAL/${TS}`, text: "A huddle started by Alice. In it: Alice, Bob Jones. It ended after 1 h 9 min." }]);
-    // Slack also changes the card with its text and edit time as they were: someone joins, the huddle ends. Its words
-    // change, at the time of the change.
     const joined = { ...room, participants: [ALICE.id, BOB.id], participant_history: [ALICE.id, BOB.id] };
     const edited = { user: "USLACKBOT", ts: "1793080300.000000" };
     const same = (ts: string, now: Record<string, unknown>, then: Record<string, unknown>) => ({
@@ -551,7 +571,6 @@ describe("translate", () => {
     expect(await receive(same("1793080400.000100", joined, room))).toMatchObject([{ kind: "edit", at: 1793080400_000, text: "A huddle started by Alice. In it: Alice, Bob Jones." }]);
     const over = { ...joined, has_ended: true, date_end: 1793080260 + 30 * 60, participants: [] };
     expect(await receive(same("1793082100.000100", over, joined))).toMatchObject([{ kind: "edit", at: 1793082100_000, text: "A huddle started by Alice. In it: Alice, Bob Jones. It ended after 30 min." }]);
-    // A change that leaves its words as they were is an update.
     expect(await receive(same("1793082200.000100", { ...over, background_id: "B" }, over))).toMatchObject([{ kind: "update" }]);
   });
 
@@ -581,14 +600,21 @@ describe("translate", () => {
     expect(await receive(changed("1793080300.000200", { text: "hello <@U0BOB>", edited: { user: ALICE.id, ts: "1793080299.000000" } }, { text: "hello" }))).toEqual([
       expect.objectContaining({ kind: "edit", at: 1793080299_000, message: `slack:#C0GENERAL/${TS}`, person: expect.objectContaining({ name: "Alice" }), fromMe: false, text: "hello @Bob Jones", mentions: ["slack:@U0BOB"] }),
     ]);
-    // A link preview: Slack changed the message, nobody edited it.
     const [preview] = await receive(
-      changed("1793080301.000200", { text: "see <https://example.com>", attachments: [{ from_url: "https://example.com", title: "Example" }] }, { text: "see <https://example.com>" }),
+      changed(
+        "1793080301.000200",
+        { text: "see <https://example.com>", attachments: [{ from_url: "https://example.com", service_name: "Example site", title: "Example", text: "An example" }, { text: "a bot's card" }] },
+        { text: "see <https://example.com>" },
+      ),
     );
-    expect(preview).toMatchObject({ kind: "update", message: `slack:#C0GENERAL/${TS}`, fromMe: false });
+    expect(preview).toMatchObject({
+      kind: "update",
+      message: `slack:#C0GENERAL/${TS}`,
+      fromMe: false,
+      previews: [{ url: "https://example.com", site: "Example site", title: "Example", text: "An example" }],
+    });
     expect(preview!.person).toBeUndefined();
     expect(preview!.text).toBeUndefined();
-    // An edit of a reply keeps its thread.
     expect(
       await receive(changed("1793080302.000200", { ts: "1793080261.000100", thread_ts: TS, text: "fixed", edited: { user: ALICE.id, ts: "1793080302.000000" } }, { ts: "1793080261.000100", thread_ts: TS, text: "fxed" })),
     ).toMatchObject([{ kind: "edit", message: "slack:#C0GENERAL/1793080261.000100", thread: `slack:#C0GENERAL/${TS}` }]);
@@ -608,7 +634,6 @@ describe("translate", () => {
     ).toEqual([
       expect.objectContaining({ kind: "delete", at: 1793080400_000, message: "slack:#C0GENERAL/1793080261.000100", thread: `slack:#C0GENERAL/${TS}`, person: expect.objectContaining({ address: "slack:@U0BOB" }), fromMe: false }),
     ]);
-    // A thread's first message, deleted while it has replies, stays as a tombstone: for the log it is deleted.
     expect(
       await receive(
         changed(
@@ -638,9 +663,7 @@ describe("translate", () => {
     const [self] = await receive(joined(BOB.id));
     expect(self).toMatchObject({ kind: "join", person: { address: "slack:@U0BOB" }, fromMe: false });
     expect(self!.text).toBeUndefined();
-    // The bot invited by Alice: the bot joined, and Alice did it.
     expect(await receive(joined("UBOT", ALICE.id))).toMatchObject([{ kind: "join", person: { address: "slack:@UBOT", name: "Pots" }, fromMe: false, text: "invited by Alice (slack:@U0ALICE)" }]);
-    // The bot inviting Bob, with call.
     expect(await receive(joined(BOB.id, "UBOT"))).toMatchObject([{ kind: "join", person: { address: "slack:@U0BOB" }, fromMe: true, text: "invited by Pots (slack:@UBOT)" }]);
   });
 
@@ -655,10 +678,7 @@ describe("translate", () => {
     const { channel, receive } = await connect();
     const posted = message({ subtype: "channel_join", user: BOB.id, inviter: ALICE.id, text: "<@U0BOB> has joined the channel", ts: "1793080600.000500", event_ts: "1793080600.000500" });
     expect(await receive(posted)).toEqual([]);
-    // Read by a backfill, it is the only trace of a join while the gateway was down, so it stays.
-    expect(await channel.translate({ source: "history", channel: GENERAL.id, message: posted })).toMatchObject([
-      { kind: "message", person: { address: "slack:@U0BOB" }, text: "@Bob Jones has joined the channel" },
-    ]);
+    expect(await channel.translate({ source: "history", channel: GENERAL.id, message: posted })).toEqual([]);
   });
 
   it("translates the bot's own messages as its own, with the send ID from the metadata, and another app's message", async () => {
@@ -667,11 +687,9 @@ describe("translate", () => {
     expect(await receive(message({ ...own, text: "done", metadata: { event_type: "pi_durable_bot_send", event_payload: { send_id: "tool:7" } } }))).toEqual([
       expect.objectContaining({ kind: "message", person: { address: "slack:@UBOT", name: "Pots", bot: true }, fromMe: true, mentionsMe: false, text: "done", sendId: "tool:7" }),
     ]);
-    // Metadata of another type is not a send ID.
     const [other] = await receive(message({ ...own, ts: "1793080261.000100", metadata: { event_type: "task_created", event_payload: { send_id: "x" } } }));
     expect(other).toMatchObject({ fromMe: true });
     expect(other!.sendId).toBeUndefined();
-    // A message of an integration has a bot ID and a name, but no person in Slack.
     expect(await receive(message({ ts: "1793080262.000100", subtype: "bot_message", user: undefined, bot_id: "B0CI", username: "CI", text: "build failed" }))).toMatchObject([
       { kind: "message", person: { address: "slack:@B0CI", name: "CI", bot: true }, fromMe: false, text: "build failed" },
     ]);
@@ -688,17 +706,15 @@ describe("translate", () => {
     fake.files.set("/files-pri/T0LAB-F0PLAN/plan.png", { content: "png bytes!", type: "image/png" });
     const read = async (file: { url: string; type?: string }) => {
       const chunks: Buffer[] = [];
-      for await (const chunk of (await channel.fetchFile!(file, AbortSignal.timeout(5_000))) as AsyncIterable<Uint8Array>) chunks.push(Buffer.from(chunk));
+      for await (const chunk of (await channel.fetchFile!(file, AbortSignal.timeout(WAIT_MS))) as AsyncIterable<Uint8Array>) chunks.push(Buffer.from(chunk));
       return Buffer.concat(chunks).toString();
     };
     expect(await read(shared!.files![0]! as { url: string })).toBe("png bytes!");
     expect(fake.fileRequests).toEqual([{ path: "/files-pri/T0LAB-F0PLAN/plan.png", auth: `Bearer ${BOT_TOKEN}` }]);
 
-    // Another host, plain HTTP, or a host that only looks like Slack's: nothing is sent.
     for (const other of ["https://example.com/plan.png", "http://files.slack.com/files-pri/T0LAB-F1/plan.png", "https://files.slack.com.example.com/plan.png", "https://notslack.com/plan.png"]) {
-      await expect(channel.fetchFile!({ url: other }, AbortSignal.timeout(5_000))).rejects.toThrow("not a Slack file URL");
+      await expect(channel.fetchFile!({ url: other }, AbortSignal.timeout(WAIT_MS))).rejects.toThrow("not a Slack file URL");
     }
-    // A redirect to another host does not take the token along; that host gives the sign-in page, which is refused.
     const elsewhere = await FakeSlack.start();
     cleanup.push(() => elsewhere.close());
     fake.files.set("/files-pri/T0LAB-F0MOVED/moved.png", { redirect: `${elsewhere.origin}/files-pri/T0LAB-F0MOVED/moved.png` });
@@ -708,212 +724,186 @@ describe("translate", () => {
 });
 
 describe("backfill", () => {
-  it("backfills nothing on the first start", async () => {
-    const { fake, channel, sink, logs } = await connect();
-    await channel.backfill(sink);
-    expect(fake.called("conversations.history")).toEqual([]);
-    expect(logs.at(-1)).toBe('backfill done {"messages":0}');
-  });
+  const SINCE = 1793080260000;
 
-  it("backfills each place after its newest logged message, oldest first, with new replies in threads, and goes on past a place that fails", async () => {
-    const lastAlive = Date.parse("2026-10-26T12:00:00Z");
-    const since = (lastAlive / 1000).toFixed(6);
-    const { fake, channel, sink, events, logs } = await connect({
-      lastAlive,
-      newest: { "slack:#C0GENERAL": `slack:#C0GENERAL/${TS}` },
-      threads: { "slack:#C0GENERAL": ["slack:#C0GENERAL/1793080000.000100", "slack:#C0GENERAL/1793079000.000100"] },
-    });
-    fake.conversations.set("C0SECRET", { id: "C0SECRET", name: "secret", is_channel: true, is_member: true });
-    // #general: the logged message, then 250 new ones, which Slack gives in two pages, the newest first.
-    fake.post(GENERAL.id, { user: ALICE.id, text: "logged", ts: TS });
+  it("reads each place from its start, oldest first, with the new replies in its threads", async () => {
+    const { fake, channel, sink, events } = await connect({ threads: { "slack:#C0GENERAL": ["slack:#C0GENERAL/1793080000.000100", "slack:#C0GENERAL/1793079000.000100"] } });
     const later = Array.from({ length: 250 }, (_, index) => `${1793080300 + index}.000100`);
     for (const ts of later) fake.post(GENERAL.id, { user: BOB.id, text: `new ${ts}`, ts });
-    // A logged thread with a new reply and an old one, a new thread found from history, and a thread whose first
-    // message is gone.
     fake.post(GENERAL.id, { user: ALICE.id, text: "old thread", ts: "1793080000.000100" });
     fake.post(GENERAL.id, { user: BOB.id, text: "old reply", ts: "1793080100.000100", thread_ts: "1793080000.000100" });
     fake.post(GENERAL.id, { user: BOB.id, text: "new reply", ts: "1793090000.000100", thread_ts: "1793080000.000100" });
     fake.post(GENERAL.id, { user: BOB.id, text: "reply in a new thread", ts: "1793090001.000100", thread_ts: later[0]! });
-    // The DM has nothing logged: it starts when the gateway last ran.
-    fake.post(DM.id, { user: ALICE.id, text: "before the downtime", ts: (lastAlive / 1000 - 60).toFixed(6) });
-    fake.post(DM.id, { user: ALICE.id, text: "while you were away", ts: (lastAlive / 1000 + 60).toFixed(6) });
-    fake.route("conversations.history", (params) => (params.channel === "C0SECRET" ? { ok: false, error: "not_in_channel" } : undefined));
+    fake.post(DM.id, { user: ALICE.id, text: "before", ts: "1793100000.000100" });
+    fake.post(DM.id, { user: ALICE.id, text: "while you were away", ts: "1793100060.000100" });
 
-    await channel.backfill(sink);
-    const ids = events.map((event) => event.id);
-    expect(ids.slice(0, 250)).toEqual(later.map((ts) => `history:C0GENERAL:${ts}:`));
-    expect(ids.slice(250)).toEqual(["history:C0GENERAL:1793090000.000100:", "history:C0GENERAL:1793090001.000100:", `history:D0ALICE:${(lastAlive / 1000 + 60).toFixed(6)}:`]);
-    // History is read after the place's start, with the metadata that holds send IDs.
-    const histories = fake.called("conversations.history");
-    expect(histories.filter((call) => call.params.channel === GENERAL.id).map((call) => [call.params.oldest, call.params.inclusive, call.params.cursor])).toEqual([
-      [TS, "false", undefined],
-      [TS, "false", "200"],
+    const { missed, read, unread } = missedSince(SINCE, { "slack:#D0ALICE": 1793100060000 });
+    await channel.backfill!(sink, missed);
+    expect(events.map((event) => event.id)).toEqual([
+      ...later.map((ts) => `history:C0GENERAL:${ts}:`),
+      "history:C0GENERAL:1793090000.000100:",
+      "history:C0GENERAL:1793090001.000100:",
+      "history:D0ALICE:1793100060.000100:",
     ]);
-    expect(histories.every((call) => call.params.include_all_metadata === "true")).toBe(true);
-    expect(histories.find((call) => call.params.channel === DM.id)!.params.oldest).toBe(since);
-    // Each thread is read from the place's start: the logged ones, and the one history showed with a new reply.
-    expect(fake.called("conversations.replies").map((call) => [call.params.ts, call.params.oldest])).toEqual([
-      ["1793080000.000100", TS],
-      ["1793079000.000100", TS],
-      [later[0], TS],
-    ]);
-    // A place that cannot be read is logged and skipped; a thread that is gone is skipped quietly.
-    expect(logs.filter((line) => line.startsWith("backfill skipped a place"))).toEqual([expect.stringContaining('"channel":"C0SECRET"')]);
-    expect(logs.at(-1)).toBe('backfill done {"messages":253}');
-
+    expect(read).toEqual(["slack:#C0GENERAL", "slack:#D0ALICE", "slack:#G0GROUP"]);
+    expect(unread).toEqual({});
+    expect(fake.called("conversations.history").every((call) => call.params.include_all_metadata === "true")).toBe(true);
     expect(await channel.translate(events[250]!.raw)).toMatchObject([
       { kind: "message", message: "slack:#C0GENERAL/1793090000.000100", thread: "slack:#C0GENERAL/1793080000.000100", person: { address: "slack:@U0BOB" }, text: "new reply" },
     ]);
   });
 
-  it("reads where each place's log ends before the socket connects, so a live message does not move the backfill's start", async () => {
-    const { fake, channel } = await setUp();
-    const newest: Record<string, string> = { "slack:#C0GENERAL": `slack:#C0GENERAL/${TS}` };
-    const { sink, events } = memorySink({ lastAlive: Date.now() - 600_000, newest });
-    const read: number[] = [];
-    const newestMessage = sink.newestMessage;
-    sink.newestMessage = async (place) => {
-      read.push(fake.connections);
-      return newestMessage(place);
-    };
-    await channel.start(sink);
-    expect(read).toEqual([0]);
-    // A live message is stored and logged before the gateway's backfill reads.
-    fake.event(message({ ts: "1793090000.000100", event_ts: "1793090000.000100" }));
-    await until(() => events.length === 1);
-    newest["slack:#C0GENERAL"] = "slack:#C0GENERAL/1793090000.000100";
-    await channel.backfill(sink);
-    expect(fake.called("conversations.history").find((call) => call.params.channel === GENERAL.id)!.params.oldest).toBe(TS);
+  const at = (seconds: number) => `${seconds}.000100`;
+  const DAY = 24 * 60 * 60;
+  const SINCE_S = SINCE / 1000;
+  const placeWith = (roots: string[]) => ({ threads: { "slack:#C0GENERAL": roots.map((ts) => `slack:#C0GENERAL/${ts}`) } });
+
+  it("asks only the threads with a new reply, however many the place has and however old they are", async () => {
+    const roots = Array.from({ length: 40 }, (_, index) => at(SINCE_S - (index + 1) * DAY));
+    const { fake, channel, sink, events } = await connect(placeWith(roots));
+    for (const ts of roots) {
+      fake.post(GENERAL.id, { user: ALICE.id, text: "thread", ts });
+      fake.post(GENERAL.id, { user: BOB.id, text: "old reply", ts: at(Number.parseInt(ts, 10) + 1), thread_ts: ts });
+    }
+    fake.post(GENERAL.id, { user: BOB.id, text: "a late reply", ts: at(SINCE_S + 60), thread_ts: roots[39]! });
+    await channel.backfill!(sink, missedSince(SINCE).missed);
+    expect(events.map((event) => event.id)).toEqual([`history:C0GENERAL:${at(SINCE_S + 60)}:`]);
+    expect(fake.called("conversations.replies").map((call) => call.params.ts)).toEqual([roots[39]]);
+    expect(fake.called("conversations.history")).toHaveLength(3);
   });
 
-  it("keeps where a backfill that failed began, which live messages do not move, and the next start reads from there", async () => {
-    const lastAlive = Date.parse("2026-10-26T12:00:00Z");
-    const { fake, channel, sink, events, deliver, dir } = await connect({ lastAlive, newest: { "slack:#C0GENERAL": `slack:#C0GENERAL/${TS}` } });
-    const kept = () => JSON.parse(readFileSync(join(dir, "channels", "slack.json"), "utf8")).recovering;
-    // While the gateway was down, two messages came to #general; Slack refuses its history for now.
-    let refuse = true;
-    fake.route("conversations.history", (params) => (refuse && params.channel === GENERAL.id ? { ok: false, error: "internal_error" } : undefined));
-    for (const ts of ["1793080300.000100", "1793080400.000100"]) fake.post(GENERAL.id, { user: BOB.id, text: `missed ${ts}`, ts });
-    await channel.backfill(sink);
-    expect(events).toEqual([]);
-    expect(kept()).toEqual({ [GENERAL.id]: TS });
-
-    // A live message comes after: the log's newest message is now past the two that were not read.
-    const live = "1793090000.000100";
-    fake.post(GENERAL.id, { user: ALICE.id, text: "live", ts: live });
-    await deliver([message({ ts: live, event_ts: live })]);
-    expect(kept()).toEqual({ [GENERAL.id]: TS });
-    await channel.stop();
-
-    // The next start, with the live message as the newest logged one: it reads from where the failed backfill began.
-    refuse = false;
-    const again = createChannel({ id: "slack", type: "slack", secrets: join(dir, "slack.env") }, { botDir: dir, botName: "Pots", log: () => {} }, fake.api);
-    cleanup.push(() => again.stop());
-    const later = memorySink({ lastAlive: Date.now(), newest: { "slack:#C0GENERAL": `slack:#C0GENERAL/${live}` } });
-    await again.start(later.sink);
-    await again.backfill(later.sink);
-    expect(later.events.map((event) => event.id)).toEqual(["history:C0GENERAL:1793080300.000100:", "history:C0GENERAL:1793080400.000100:", `history:C0GENERAL:${live}:`]);
-    expect(kept()).toEqual({});
+  it("reads the first reply to an older message, which had no thread before", async () => {
+    const { fake, channel, sink, events } = await connect();
+    fake.post(GENERAL.id, { user: ALICE.id, text: "a question", ts: at(SINCE_S - DAY) });
+    fake.post(GENERAL.id, { user: BOB.id, text: "an answer", ts: at(SINCE_S + 60), thread_ts: at(SINCE_S - DAY) });
+    await channel.backfill!(sink, missedSince(SINCE).missed);
+    expect(events.map((event) => event.id)).toEqual([`history:C0GENERAL:${at(SINCE_S + 60)}:`]);
   });
 
-  it("keeps the start of a place with nothing logged before the socket connects, so a stop before the backfill loses nothing", async () => {
-    const lastAlive = Date.parse("2026-10-26T12:00:00Z");
-    const since = (lastAlive / 1000).toFixed(6);
-    const { fake, channel, deliver, dir } = await connect({ lastAlive });
-    // While the gateway was down, Alice wrote in the DM, which has nothing logged; then a live message came, and the
-    // channel stopped before its backfill ran.
-    const missed = (lastAlive / 1000 + 60).toFixed(6);
-    const live = (lastAlive / 1000 + 120).toFixed(6);
-    fake.post(DM.id, { user: ALICE.id, text: "while you were away", ts: missed });
-    fake.post(DM.id, { user: ALICE.id, text: "live", ts: live });
-    await deliver([message({ channel: DM.id, channel_type: "im", ts: live, event_ts: live })]);
-    await channel.stop();
-
-    const again = createChannel({ id: "slack", type: "slack", secrets: join(dir, "slack.env") }, { botDir: dir, botName: "Pots", log: () => {} }, fake.api);
-    cleanup.push(() => again.stop());
-    const later = memorySink({ lastAlive: Date.now(), newest: { "slack:#D0ALICE": `slack:#D0ALICE/${live}` } });
-    await again.start(later.sink);
-    await again.backfill(later.sink);
-    expect(fake.called("conversations.history").find((call) => call.params.channel === DM.id)!.params.oldest).toBe(since);
-    expect(later.events.map((event) => event.id)).toContain(`history:D0ALICE:${missed}:`);
+  it("goes over what lies between two known threads in a busy place", async () => {
+    const roots = [at(SINCE_S - 40 * DAY), at(SINCE_S - 39 * DAY)];
+    const { fake, channel, sink, events } = await connect(placeWith(roots));
+    for (const ts of roots) fake.post(GENERAL.id, { user: ALICE.id, text: "thread", ts });
+    fake.historyPage = 10;
+    for (let index = 0; index < 100; index++) fake.post(GENERAL.id, { user: BOB.id, text: "chat", ts: at(SINCE_S - DAY - index) });
+    for (const ts of roots) fake.post(GENERAL.id, { user: BOB.id, text: "a late reply", ts: at(SINCE_S + Number.parseInt(ts, 10) / DAY), thread_ts: ts });
+    await channel.backfill!(sink, missedSince(SINCE).missed);
+    expect(events).toHaveLength(2);
+    expect(fake.called("conversations.history").filter((call) => call.params.channel === GENERAL.id).map((call) => call.params.latest)).toEqual([undefined, roots[1]]);
   });
 
-  it("reads the places of the pages it has when a later page of the list fails, and keeps the start of the places not found yet", async () => {
-    const lastAlive = Date.parse("2026-10-26T12:00:00Z");
-    const { fake, channel, sink, deliver, dir } = await connect({ lastAlive });
-    fake.route("users.conversations", (params) =>
-      params.cursor ? { ok: false, error: "internal_error" } : { channels: [GENERAL], response_metadata: { next_cursor: "1" } },
-    );
-    await expect(channel.backfill(sink)).rejects.toThrow(/internal_error/);
-    expect(fake.called("conversations.history").map((call) => call.params.channel)).toEqual([GENERAL.id]);
-    expect(JSON.parse(readFileSync(join(dir, "channels", "slack.json"), "utf8"))).toEqual({ recovering: {}, fallback: (lastAlive / 1000).toFixed(6), ended: [GENERAL.id] });
-
-    // #general's backfill ended, and a live message came. The next start reads it after that message, not from the
-    // fallback, which stays for the places not found yet.
-    const live = "1793090000.000100";
-    await deliver([message({ ts: live, event_ts: live })]);
-    await channel.stop();
-    const again = createChannel({ id: "slack", type: "slack", secrets: join(dir, "slack.env") }, { botDir: dir, botName: "Pots", log: () => {} }, fake.api);
-    cleanup.push(() => again.stop());
-    const later = memorySink({ lastAlive: Date.now(), newest: { "slack:#C0GENERAL": `slack:#C0GENERAL/${live}` } });
-    await again.start(later.sink);
-    await expect(again.backfill(later.sink)).rejects.toThrow(/internal_error/);
-    expect(fake.called("conversations.history").map((call) => [call.params.channel, call.params.oldest])).toEqual([
-      [GENERAL.id, (lastAlive / 1000).toFixed(6)],
-      [GENERAL.id, live],
-    ]);
+  it("waits at Slack's limit with nothing else held up, and ends when it is stopped", async () => {
+    const { fake, channel, sink } = await connect({ threads: {} });
+    fake.fail("conversations.history", 429, 1, 3_600);
+    const stopping = new AbortController();
+    const reading = channel.backfill!(sink, missedSince(SINCE, {}, stopping.signal).missed);
+    const ended = expect(reading).rejects.toThrow(/abort/i);
+    await until(() => fake.called("conversations.history").length === 1);
+    await channel.send("slack:@U0ALICE", "an answer meanwhile", "send-1");
+    expect(fake.called("chat.postMessage")).toHaveLength(1);
+    stopping.abort();
+    await ended;
+    expect(fake.called("conversations.history")).toHaveLength(1);
   });
 
-  it("drops the start of a place Slack says is not there for the bot, and keeps one whose reading failed for now", async () => {
-    const lastAlive = Date.parse("2026-10-26T12:00:00Z");
-    const { fake, channel, sink, dir } = await connect({ lastAlive });
+  it("has read a place that is not there for the bot, and not one whose reading failed", async () => {
+    const { fake, channel, sink } = await connect();
     fake.route("conversations.history", (params) =>
       params.channel === GENERAL.id ? { ok: false, error: "channel_not_found" } : params.channel === DM.id ? { ok: false, error: "internal_error" } : undefined,
     );
-    await channel.backfill(sink);
-    expect(JSON.parse(readFileSync(join(dir, "channels", "slack.json"), "utf8"))).toEqual({ recovering: { [DM.id]: (lastAlive / 1000).toFixed(6) } });
+    const { missed, read, unread } = missedSince(SINCE);
+    await channel.backfill!(sink, missed);
+    expect(read).toEqual(["slack:#C0GENERAL", "slack:#G0GROUP"]);
+    expect(unread).toEqual({ "slack:#D0ALICE": expect.stringContaining("internal_error") });
   });
 
-  it("writes nothing more once stopped, so a backfill still under way does not undo what the next start kept", async () => {
-    const lastAlive = Date.parse("2026-10-26T12:00:00Z");
-    const { fake, channel, sink, dir } = await connect({ lastAlive, newest: { "slack:#C0GENERAL": `slack:#C0GENERAL/${TS}` } });
-    const kept = () => JSON.parse(readFileSync(join(dir, "channels", "slack.json"), "utf8")).recovering;
-    // The first reading of #general waits until the test lets it go; the readings of #general after the stop fail.
-    let release = () => {};
-    const held = new Promise<void>((resolve) => (release = resolve));
-    let first = true;
-    let stopped = false;
-    fake.route("conversations.history", async (params) => {
-      if (params.channel === GENERAL.id && first) {
-        first = false;
-        await held;
-        return undefined;
-      }
-      return stopped && params.channel === GENERAL.id ? { ok: false, error: "internal_error" } : undefined;
-    });
-    const old = channel.backfill(sink).catch(() => {});
-    await until(() => !first);
-    await channel.stop();
-    stopped = true;
-
-    const again = createChannel({ id: "slack", type: "slack", secrets: join(dir, "slack.env") }, { botDir: dir, botName: "Pots", log: () => {} }, fake.api);
-    cleanup.push(() => again.stop());
-    const later = memorySink({ lastAlive: Date.now(), newest: { "slack:#C0GENERAL": `slack:#C0GENERAL/${TS}` } });
-    await again.start(later.sink);
-    await again.backfill(later.sink);
-    // The first backfill had not found every place, so its fallback is #general's start too.
-    const since = (lastAlive / 1000).toFixed(6);
-    expect(kept()).toEqual({ [GENERAL.id]: since });
-    release();
-    await old;
-    expect(kept()).toEqual({ [GENERAL.id]: since });
+  it("reads the places it found when a later page of the list fails, and says that it did not find all", async () => {
+    const { fake, channel, sink } = await connect();
+    fake.route("users.conversations", (params) => (params.cursor ? { ok: false, error: "internal_error" } : { channels: [GENERAL], response_metadata: { next_cursor: "1" } }));
+    const { missed, read } = missedSince(SINCE);
+    await expect(channel.backfill!(sink, missed)).rejects.toThrow(/internal_error/);
+    expect(read).toEqual(["slack:#C0GENERAL"]);
   });
 
-  it("does not start when it cannot keep where the backfill starts", async () => {
+  it.each([
+    ["0.9.11", { recovering: { C0GENERAL: TS, D0ALICE: "1793080000.000000" } }, {}],
+    ["0.9.12", { recovering: { C0GENERAL: TS, D0ALICE: "1793080000.000000" }, fallback: "1793070000.000000", ended: ["G0GROUP"] }, { since: 1793070000000 }],
+  ])("gives the starts that a home from %s kept, once", async (_, state, since) => {
     const { channel, dir } = await setUp();
-    writeFileSync(join(dir, "channels"), "not a folder");
-    const { sink } = memorySink({ lastAlive: Date.now() - 600_000 });
-    await expect(channel.start(sink)).rejects.toThrow();
+    expect(channel.savedStarts!()).toBeUndefined();
+    mkdirSync(join(dir, "channels"));
+    writeFileSync(join(dir, "channels", "slack.json"), JSON.stringify(state));
+    const saved = channel.savedStarts!()!;
+    expect(saved).toMatchObject({ starts: { "slack:#C0GENERAL": 1793080260000, "slack:#D0ALICE": 1793080000000 }, ...since });
+    saved.forget();
+    expect(channel.savedStarts!()).toBeUndefined();
+    expect(existsSync(join(dir, "channels", "slack.json"))).toBe(false);
+  });
+});
+
+describe("the connection", () => {
+  it("says why Slack closed it, and when it is back", async () => {
+    const { fake, changes } = await connect();
+    fake.recycle("refresh_requested");
+    await until(() => changes.length === 2);
+    expect(changes).toEqual([{ state: "dropped", reason: "Slack said refresh_requested" }, { state: "back", replayed: false }]);
+    expect(fake.connections).toBe(2);
+  });
+
+  it("is back when a second socket opens after the first one closed before Slack's hello", async () => {
+    const { fake, channel } = await setUp();
+    fake.closeBeforeHello = 1;
+    const { sink, changes } = memorySink();
+    await channel.start(sink);
+    await until(() => changes.length === 2);
+    expect(changes).toEqual([{ state: "dropped", reason: expect.any(String) }, { state: "back", replayed: false }]);
+    expect(fake.open).toBe(1);
+  });
+
+  it("says that it gave up when Slack refuses the reconnect", async () => {
+    const { fake, changes } = await connect();
+    fake.route("apps.connections.open", () => ({ ok: false, error: "invalid_auth" }));
+    fake.cut();
+    await until(() => changes.length === 2);
+    expect(changes).toEqual([{ state: "dropped", reason: expect.any(String) }, { state: "gave up", reason: expect.stringContaining("invalid_auth") }]);
+  });
+
+  it("fails its start with Slack's reason, and can start again", async () => {
+    const { fake, channel } = await setUp();
+    let refuse = true;
+    fake.route("apps.connections.open", () => (refuse ? { ok: false, error: "invalid_auth" } : undefined));
+    const { sink } = memorySink();
+    await expect(channel.start(sink)).rejects.toThrow(/invalid_auth/);
+    refuse = false;
+    await channel.stop();
+    await channel.start(sink);
+    expect(fake.connections).toBe(1);
+  });
+
+  it("leaves no socket open when it is stopped while it starts", async () => {
+    const { fake, channel } = await setUp();
+    let release = () => {};
+    let asked = false;
+    fake.route("apps.connections.open", async () => {
+      asked = true;
+      await new Promise<void>((resolve) => (release = resolve));
+      return undefined;
+    });
+    const { sink, changes } = memorySink();
+    void channel.start(sink).catch(() => {});
+    await until(() => asked);
+    await channel.stop();
+    release();
+    await sleep(300);
+    expect(fake.open).toBe(0);
+    expect(changes).toEqual([]);
+  });
+
+  it("still sends while its socket is down, because a send is a request of its own", async () => {
+    const { fake, channel } = await connect();
+    await channel.stop();
+    await channel.send("slack:#C0GENERAL", "still here", "tool:1");
+    expect(fake.called("chat.postMessage")).toHaveLength(1);
   });
 });
 
@@ -921,16 +911,13 @@ describe("sending", () => {
   it("refuses a text over 12000 characters as Slack gets it, and never cuts one", async () => {
     const { fake, channel } = await connect();
     expect(channel.checkText!("slack:#C0GENERAL", "x".repeat(12000))).toBeUndefined();
-    // A person address becomes the shorter <@U0ALICE> before the count, and an emoji counts once.
     expect(channel.checkText!("slack:#C0GENERAL", `${"x".repeat(11990)}<slack:@U0ALICE>`)).toBeUndefined();
     expect(channel.checkText!("slack:#C0GENERAL", "😀".repeat(12000))).toBeUndefined();
-    // An emoji placeholder counts as what Slack gets: {{emoji:thumbs_up}} goes as :+1:.
     expect(channel.checkText!("slack:#C0GENERAL", `${"x".repeat(11996)}{{emoji:thumbs_up}}`)).toBeUndefined();
     const refusal = "Slack allows at most 12000 characters in one message; this one has 12001. Send it in parts.";
     expect(channel.checkText!("slack:#C0GENERAL", "x".repeat(12001))).toBe(refusal);
     await expect(channel.send("slack:#C0GENERAL", "x".repeat(12001), "tool:1")).rejects.toThrow(refusal);
     expect(fake.called("chat.postMessage")).toEqual([]);
-    // At the limit, the text goes out whole.
     await channel.send("slack:#C0GENERAL", "x".repeat(12000), "tool:2");
     expect(fake.called("chat.postMessage")[0]!.params.markdown_text).toBe("x".repeat(12000));
   });
@@ -943,24 +930,19 @@ describe("sending", () => {
     const posted = () => fake.called("chat.postMessage").at(-1)!.params;
     const metadata = (sendId: string) => JSON.stringify({ event_type: "pi_durable_bot_send", event_payload: { send_id: sendId } });
 
-    // A place: a post in it.
     const sent = await channel.send("slack:#C0GENERAL", "**hi** <slack:@U0BOB>, see <slack:#C0GENERAL> :tada:", "tool:1");
     expect(posted()).toEqual({ channel: GENERAL.id, markdown_text: "**hi** <@U0BOB>, see <#C0GENERAL> :tada:", unfurl_links: "false", unfurl_media: "false", metadata: metadata("tool:1") });
     expect(sent).toMatchObject({ message: expect.stringMatching(/^slack:#C0GENERAL\/\d+\.\d{6}$/), place: "slack:#C0GENERAL" });
-    // An address written with an extra @, as in Slack's own <@U…>, mentions all the same.
     await channel.send("slack:#C0GENERAL", "<@slack:@U0BOB> see <@slack:#C0GENERAL>", "tool:0");
     expect(posted()).toMatchObject({ markdown_text: "<@U0BOB> see <#C0GENERAL>" });
-    // What send gives back is stored as the bot's own message, with its send ID.
     expect(await channel.translate(JSON.parse(JSON.stringify(sent.raw)))).toEqual([
       expect.objectContaining({ kind: "message", message: sent.message, fromMe: true, person: { address: "slack:@UBOT", name: "Pots", bot: true }, sendId: "tool:1", mentions: ["slack:@U0BOB"] }),
     ]);
 
-    // A reply in a thread: in the thread of its first message.
     const reply = await channel.send("slack:#C0GENERAL/1793080261.000100", "on it", "tool:2");
     expect(posted()).toMatchObject({ channel: GENERAL.id, thread_ts: TS, markdown_text: "on it", metadata: metadata("tool:2") });
     expect(fake.called("conversations.replies").at(-1)!.params).toEqual({ channel: GENERAL.id, ts: "1793080261.000100", limit: "1" });
     expect(await channel.translate(JSON.parse(JSON.stringify(reply.raw)))).toMatchObject([{ thread: `slack:#C0GENERAL/${TS}`, sendId: "tool:2" }]);
-    // The thread itself (its first message), and a message with no thread yet: a reply under it.
     await channel.send(`slack:#C0GENERAL/${TS}`, "to the thread", "tool:3");
     expect(posted()).toMatchObject({ thread_ts: TS });
     await channel.send("slack:#C0GENERAL/1793080262.000100", "a new thread", "tool:4");
@@ -971,23 +953,99 @@ describe("sending", () => {
   it("puts a bare URL that touches Chinese text in angle brackets, as Slack links it then, unless that makes the text too long", async () => {
     const { fake, channel } = await connect();
     const posted = () => fake.called("chat.postMessage").at(-1)!.params.markdown_text;
-    // Slack's markdown_text links a bare URL only after a space and ends it only at one: "：https://…" is no link.
     await channel.send("slack:#C0GENERAL", "两步都在这个链接里：https://coly.example/d/abc/", "tool:1");
     expect(posted()).toBe("两步都在这个链接里：<https://coly.example/d/abc/>");
     await channel.send("slack:#C0GENERAL", "见 https://example.com/a，看看 <slack:@U0BOB>：https://example.com/a|b。", "tool:2");
     expect(posted()).toBe("见 <https://example.com/a>，看看 <@U0BOB>：<https://example.com/a%7Cb>。");
-    // Slack ends a bare URL only at an ASCII space.
     await channel.send("slack:#C0GENERAL", "见 https://example.com/c\u3000看看", "tool:5");
     expect(posted()).toBe("见 <https://example.com/c>\u3000看看");
-    // A URL with spaces around it, or in code, stays as it is.
     await channel.send("slack:#C0GENERAL", "见 https://example.com/a 看看 `：https://example.com/b`", "tool:3");
     expect(posted()).toBe("见 https://example.com/a 看看 `：https://example.com/b`");
-    // At the limit, the text goes as it is.
     const full = `${"x".repeat(11979)}：https://example.com/`;
     expect(full).toHaveLength(12000);
     expect(channel.checkText!("slack:#C0GENERAL", full)).toBeUndefined();
     await channel.send("slack:#C0GENERAL", full, "tool:4");
     expect(posted()).toBe(full);
+  });
+
+  it("keeps bold and italics next to a non-ASCII character, which Slack's Markdown takes for a letter, by sending that character as a reference", async () => {
+    const { fake, channel } = await connect();
+    const posted = () => fake.called("chat.postMessage").at(-1)!.params.markdown_text;
+    let sends = 0;
+    const sent = async (text: string) => {
+      await channel.send("slack:#C0GENERAL", text, `tool:${++sends}`);
+      return posted();
+    };
+    expect(await sent('3. 🔶 **第 7 题要不要写"我们有三个 agent"**。这是')).toBe('3. 🔶 **第 7 题要不要写"我们有三个 agent"**&#x3002;这是');
+    expect(await sent("- **Where are you based?**：Sydney")).toBe("- **Where are you based?**&#xFF1A;Sydney");
+    expect(await sent("[商店](https://shop.example/a)：**$21.99**。没查到")).toBe("[商店](https://shop.example/a)&#xFF1A;**$21.99**。没查到");
+    expect(await sent("关键是“**“按时”**”和🔶_(可选)_🔶")).toBe("关键是“**“按时”**”和&#x1F536;_(可选)_&#x1F536;");
+    expect(await sent("先看。_注意_。再看")).toBe("先看&#x3002;_注意_&#x3002;再看");
+    for (const kept of ["**数量填 20**。依据", "签名栏留给 **Alice Chen（Director）**和**你本人**；", '代码 `**"x"**。` 不变', "\\*\\*不是粗体\\*\\*。", '~~"删掉"~~。', '**"x"** 。']) {
+      expect(await sent(kept)).toBe(kept);
+    }
+    const full = `${"x".repeat(11991)} **"a"**。`;
+    expect(full).toHaveLength(12000);
+    expect(channel.checkText!("slack:#C0GENERAL", full)).toBeUndefined();
+    expect(await sent(full)).toBe(full);
+  });
+
+  it("keeps bold and italics inside each other, as a reference's & and ; are punctuation to the run around it", async () => {
+    const { fake, channel } = await connect();
+    const posted = () => fake.called("chat.postMessage").at(-1)!.params.markdown_text;
+    let sends = 0;
+    const sent = async (text: string) => {
+      await channel.send("slack:#C0GENERAL", text, `tool:${++sends}`);
+      return posted();
+    };
+    expect(await sent("当前：**已完成 *95%*。**继续。")).toBe("当前：**已完成 *95%*&#x3002;**&#x7EE7;续。");
+    expect(await sent("这是**《_书名_》**。")).toBe("这&#x662F;**&#x300A;_书名_&#x300B;**&#x3002;");
+    expect(await sent("v1**（_beta_）**")).toBe("v&#x31;**&#xFF08;_beta_&#xFF09;**");
+    expect(await sent('这是*（**"$21.99"**）*的')).toBe('这&#x662F;*&#xFF08;**"$21.99"**&#xFF09;*&#x7684;');
+  });
+
+  it("sends a paragraph as written when a reference in it would change what Pots reads there", async () => {
+    const { fake, channel } = await connect();
+    const posted = () => fake.called("chat.postMessage").at(-1)!.params.markdown_text;
+    let sends = 0;
+    const sent = async (text: string) => {
+      await channel.send("slack:#C0GENERAL", text, `tool:${++sends}`);
+      return posted();
+    };
+    for (const kept of [
+      '调用 __init__的**"参数"**',
+      '用 _id_的**"值"**',
+      "把 D:\\表**(旧)**.xlsx 改名",
+      "[价格：**$9**]\n\n[价格：**$9**]: https://example.org/",
+      "[。_a_][]\n\n[。_a_]: https://example.org/",
+      "https://example.com/中**<https://b.example>**",
+      "www.example.com/a。_<https://b.example>_",
+    ]) {
+      expect(await sent(kept)).toBe(kept);
+    }
+    expect(await sent('用 _id_的**"值"**\n\n这是**"$21.99"**。')).toBe('用 _id_的**"值"**\n\n这&#x662F;**"$21.99"**&#x3002;');
+  });
+
+  it("keeps bold and italics after a leading byte order mark", async () => {
+    const { fake, channel } = await connect();
+    const posted = () => fake.called("chat.postMessage").at(-1)!.params.markdown_text;
+    await channel.send("slack:#C0GENERAL", "\uFEFF`中文`**粗体**。", "tool:1");
+    expect(posted()).toBe("\uFEFF`中文`**粗体**。");
+    await channel.send("slack:#C0GENERAL", '\uFEFF**"x"**。', "tool:2");
+    expect(posted()).toBe('\uFEFF**"x"**&#x3002;');
+  });
+
+  it("keeps a bare URL's angle brackets when they fit and the references do not", async () => {
+    const { fake, channel } = await connect();
+    const posted = () => fake.called("chat.postMessage").at(-1)!.params.markdown_text.replace(/x{100,}/, "…");
+    const head = "见：https://example.com/a，";
+    const tail = ' **"a"**。';
+    const near = `${head}${"x".repeat(11995 - head.length - tail.length)}${tail}`;
+    expect(near).toHaveLength(11995);
+    await channel.send("slack:#C0GENERAL", near, "tool:1");
+    expect(posted()).toBe('见：<https://example.com/a>，… **"a"**。');
+    const over = `${head}${"x".repeat(12001 - head.length - tail.length)}${tail}`;
+    expect(channel.checkText!("slack:#C0GENERAL", over)).toBe("Slack allows at most 12000 characters in one message; this one has 12003. Send it in parts.");
   });
 
   it("writes to a person in a DM", async () => {
@@ -1006,16 +1064,37 @@ describe("sending", () => {
     const inThread = await channel.send(`slack:#C0GENERAL/${TS}`, "two", "tool:2");
     const inDm = await channel.send("slack:@U0ALICE", "three", "tool:3");
 
-    const found = await channel.findSent("slack:#C0GENERAL", "tool:1", since);
+    const found = await channel.findSent!("slack:#C0GENERAL", "tool:1", since);
     expect(found).toMatchObject({ message: inPlace.message, place: "slack:#C0GENERAL" });
     expect(await channel.translate(JSON.parse(JSON.stringify(found!.raw)))).toMatchObject([{ message: inPlace.message, fromMe: true, sendId: "tool:1" }]);
-    expect(await channel.findSent(`slack:#C0GENERAL/${TS}`, "tool:2", since)).toMatchObject({ message: inThread.message });
-    expect(await channel.findSent("slack:@U0ALICE", "tool:3", since)).toMatchObject({ message: inDm.message, place: "slack:#D0ALICE" });
-    // History is read from a minute before the send started, with the metadata.
+    expect(await channel.findSent!(`slack:#C0GENERAL/${TS}`, "tool:2", since)).toMatchObject({ message: inThread.message });
+    expect(await channel.findSent!("slack:@U0ALICE", "tool:3", since)).toMatchObject({ message: inDm.message, place: "slack:#D0ALICE" });
     expect(fake.called("conversations.history")[0]!.params).toMatchObject({ channel: GENERAL.id, oldest: ((since - 60_000) / 1000).toFixed(6), include_all_metadata: "true" });
-    // A send in the thread is found in the thread, not in the place's history.
-    expect(await channel.findSent("slack:#C0GENERAL", "tool:2", since)).toBeUndefined();
-    expect(await channel.findSent("slack:#C0GENERAL", "tool:9", since)).toBeUndefined();
+    expect(await channel.findSent!("slack:#C0GENERAL", "tool:2", since)).toBeUndefined();
+    expect(await channel.findSent!("slack:#C0GENERAL", "tool:9", since)).toBeUndefined();
+  });
+
+  it("does not take another bot's message with the same send ID for its own", async () => {
+    const { fake, channel } = await connect();
+    const since = Date.now();
+    const metadata = { event_type: SEND_EVENT_TYPE, event_payload: { send_id: "tool:1" } };
+    fake.post(GENERAL.id, { user: "U0OTHERBOT", bot_id: "B0OTHER", bot_profile: { id: "B0OTHER", user_id: "U0OTHERBOT", name: "other" }, text: "not mine", ts: (since / 1000).toFixed(6), metadata } as never);
+    expect(await channel.findSent!("slack:#C0GENERAL", "tool:1", since)).toBeUndefined();
+    const mine = await channel.send("slack:#C0GENERAL", "mine", "tool:1");
+    expect(await channel.findSent!("slack:#C0GENERAL", "tool:1", since)).toMatchObject({ message: mine.message });
+  });
+
+  it("fails to look for a send while it does not know who the bot is, so the send is not posted again", async () => {
+    const { fake, channel } = await setUp({ retryConfig: { retries: 0 }, timeout: 2000 });
+    fake.fail("auth.test", 400);
+    const { sink } = memorySink();
+    await expect(channel.start(sink)).rejects.toThrow(/400/);
+    const since = Date.now();
+    const metadata = { event_type: SEND_EVENT_TYPE, event_payload: { send_id: "tool:1" } };
+    fake.post(GENERAL.id, { user: BOT.user_id, bot_id: BOT.bot_id, text: "mine", ts: (since / 1000).toFixed(6), metadata } as never);
+    await expect(channel.findSent!("slack:#C0GENERAL", "tool:1", since)).rejects.toThrow();
+    await expect(channel.send("slack:#C0GENERAL", "again", "tool:1")).rejects.toThrow();
+    expect(fake.called("chat.postMessage")).toEqual([]);
   });
 
   it("reacts by name, with or without colons, or by the emoji itself, and takes a reaction already there or already gone as done", async () => {
@@ -1038,7 +1117,6 @@ describe("sending", () => {
     expect(fake.called("reactions.add")[0]!.params).toEqual({ channel: GENERAL.id, timestamp: TS, name: "eyes" });
     expect([...fake.reactions]).toEqual([`C0GENERAL/${TS}/white_check_mark`, `C0GENERAL/${TS}/+1`]);
     await expect(channel.react(`slack:#C0GENERAL/${TS}`, "🫨🫨", false)).rejects.toThrow("unknown emoji 🫨🫨: give its Slack name");
-    // A name with a skin tone, as Slack takes it.
     await channel.react(`slack:#C0GENERAL/${TS}`, ":thumbsup::skin-tone-6:", false);
     expect(fake.called("reactions.add").at(-1)!.params.name).toBe("thumbsup::skin-tone-6");
     await expect(channel.react(`slack:#C0GENERAL/1793080999.000100`, "eyes", false)).rejects.toThrow("message_not_found");
@@ -1050,7 +1128,6 @@ describe("sending", () => {
     fake.post(GENERAL.id, { user: "UBOT", text: "draft", ts: TS });
     expect(await channel.call("chat.update", { channel: GENERAL.id, ts: TS, markdown_text: "final" })).toMatchObject({ ok: true, ts: TS });
     expect(fake.called("chat.update")[0]).toMatchObject({ params: { channel: GENERAL.id, ts: TS, markdown_text: "final" }, auth: `Bearer ${BOT_TOKEN}` });
-    // A method the Slack SDK has no function for goes as it is.
     fake.route("pins.list", (params) => ({ items: [], channel: params.channel }));
     expect(await channel.call("pins.list", { channel: GENERAL.id })).toMatchObject({ ok: true, items: [] });
     await expect(channel.call("no.such.method", {})).rejects.toThrow("unknown_method");
@@ -1066,7 +1143,6 @@ describe("sending", () => {
   it("passes a file ID on as it is, and fails at once for a local file that is not there", async () => {
     const { fake, channel, dir } = await connect();
     fake.route("files.delete", () => ({}));
-    // files.delete takes the file's ID. Read as a path, it was a body that never ended, and Slack answered 408.
     expect(await channel.call("files.delete", { file: "F0TAKE1PDF" })).toMatchObject({ ok: true });
     expect(fake.called("files.delete")).toEqual([expect.objectContaining({ params: { file: "F0TAKE1PDF" }, files: {} })]);
     const started = Date.now();
@@ -1084,17 +1160,14 @@ describe("sending", () => {
     const { fake, channel } = await connect({}, { timeout: 300, retryConfig: { retries: 10, minTimeout: 20, maxTimeout: 20, maxRetryTime: 1_000 } });
     fake.route("files.info", (params) => ({ file: { id: params.file } }));
     fake.route("files.delete", () => ({}));
-    // An HTTP error once: the next try gets the answer.
     fake.fail("files.info", 503, 1);
     expect(await channel.call("files.info", { file: "F0ONE" })).toMatchObject({ ok: true });
     expect(fake.called("files.info")).toHaveLength(2);
-    // Slack answers 408 each time: the tries stop after the retry time, not after the SDK's default of about 30 minutes.
     fake.fail("files.delete", 408);
     let started = Date.now();
     await expect(channel.call("files.delete", { file: "F0TAKE1PDF" })).rejects.toThrow(/^An HTTP protocol error occurred: statusCode = 408; tried for \d+ s, then gave up$/);
     expect(Date.now() - started).toBeLessThan(3_000);
     expect(fake.called("files.delete").length).toBeGreaterThan(1);
-    // No answer at all: each try ends at the request timeout.
     fake.fail("pins.list", "silent");
     started = Date.now();
     await expect(channel.call("pins.list", { channel: GENERAL.id })).rejects.toThrow(/^A request error occurred: timeout of 300ms exceeded; tried for \d+ s, then gave up$/);
@@ -1105,7 +1178,6 @@ describe("sending", () => {
   it("posts a send once when Slack took it but its answer was lost, and again when Slack did not take it", async () => {
     const { fake, channel } = await connect({}, { timeout: 300, retryConfig: { retries: 10, minTimeout: 20, maxTimeout: 20, maxRetryTime: 1_000 } });
     const posts = async () => ((await channel.call("conversations.history", { channel: GENERAL.id, include_all_metadata: true })) as { messages: SlackMessage[] }).messages;
-    // Slack took the post: no answer, or the connection closed. It is found by its send ID, not posted again.
     for (const [status, sendId] of [["taken", "tool:1"], ["dropped", "tool:2"]] as const) {
       fake.fail("chat.postMessage", status, 1);
       const sent = await channel.send("slack:#C0GENERAL", `hello ${status}`, sendId);
@@ -1114,14 +1186,12 @@ describe("sending", () => {
       expect(await channel.translate(JSON.parse(JSON.stringify(sent.raw)))).toMatchObject([{ message: sent.message, fromMe: true, sendId, text: `hello ${status}` }]);
     }
     expect(fake.called("chat.postMessage")).toHaveLength(2);
-    // Slack did not take it: no answer, or an HTTP error. Not found, so posted again.
     fake.fail("chat.postMessage", "silent", 1);
     await channel.send("slack:#C0GENERAL", "hello silent", "tool:3");
     fake.fail("chat.postMessage", 503, 1);
     await channel.send("slack:#C0GENERAL", "hello 503", "tool:4");
     expect(fake.called("chat.postMessage")).toHaveLength(6);
     expect((await posts()).map((message) => message.text).reverse()).toEqual(["hello taken", "hello dropped", "hello silent", "hello 503"]);
-    // Slack never answers: the send ends after the retry time, and says how long it tried.
     fake.fail("chat.postMessage", "silent");
     const started = Date.now();
     await expect(channel.send("slack:#C0GENERAL", "hello nobody", "tool:5")).rejects.toThrow(/^A request error occurred: timeout of 300ms exceeded; tried for \d+ s, then gave up$/);
@@ -1138,27 +1208,44 @@ describe("sending", () => {
       ts: `${Math.floor(Date.now() / 1000)}.900001`,
       metadata: { event_type: "pi_durable_bot_send", event_payload: { send_id: "tool:1" } },
     };
-    // No answer: the try ends at 300 ms. The post comes into the history at 400 ms, during the wait of 500 ms. The look
-    // right before the next post finds it, so it is not posted again.
     fake.fail("chat.postMessage", "silent", 1);
     const sending = channel.send("slack:#C0GENERAL", "late", "tool:1");
     await until(() => fake.called("chat.postMessage").length === 1);
     setTimeout(() => fake.post(GENERAL.id, taken), 400);
     expect((await sending).message).toBe(`slack:#C0GENERAL/${taken.ts}`);
     expect(fake.called("chat.postMessage")).toHaveLength(1);
-    // An HTTP error, then a look that Slack refuses for a while: looked for again, and posted again once a look worked.
     let looks = 0;
     fake.route("conversations.history", () => (++looks === 1 ? { ok: false, error: "service_unavailable" } : undefined));
     fake.fail("chat.postMessage", 503, 1);
     await channel.send("slack:#C0GENERAL", "after the outage", "tool:2");
     expect(looks).toBe(2);
     expect(fake.called("chat.postMessage")).toHaveLength(3);
-    // No tries left: a last look finds a post that Slack took.
     const once = await connect({}, { timeout: 300, retryConfig: { retries: 0 } });
     once.fake.fail("chat.postMessage", "taken", 1);
     await once.channel.send("slack:#C0GENERAL", "the last look", "tool:3");
     expect(once.fake.called("chat.postMessage")).toHaveLength(1);
     expect(once.fake.called("conversations.history")).toHaveLength(1);
+  });
+
+  it("says that a send surely did not go out only when Slack refused it, or it never left", async () => {
+    const { fake, channel } = await connect({}, { timeout: 300, retryConfig: { retries: 0 } });
+    const failure = (error: string) => {
+      fake.route("chat.postMessage", () => ({ ok: false, error }));
+      return channel.send("slack:#C0GENERAL", "hello", "tool:1").then(() => undefined, (thrown: unknown) => thrown);
+    };
+    expect(await failure("not_in_channel")).toBeInstanceOf(NotSent);
+    for (const answer of ["internal_error", "", "<html>proxy error</html>"]) expect(await failure(answer)).not.toBeInstanceOf(NotSent);
+    fake.route("conversations.open", () => ({ ok: false, error: "user_not_found" }));
+    await expect(channel.send("slack:@U0ALICE", "hello", "tool:2")).rejects.toBeInstanceOf(NotSent);
+    const { channel: connecting } = await setUp();
+    await expect(connecting.send("slack:#C0GENERAL", "hello", "tool:3")).rejects.toBeInstanceOf(NotSent);
+  });
+
+  it("says that a send's outcome is not known when the look after a lost answer is refused", async () => {
+    const { fake, channel } = await connect({}, { timeout: 300, retryConfig: { retries: 0 } });
+    fake.fail("chat.postMessage", "silent", 1);
+    fake.route("conversations.history", () => ({ ok: false, error: "missing_scope" }));
+    await expect(channel.send("slack:#C0GENERAL", "hello", "tool:1")).rejects.not.toBeInstanceOf(NotSent);
   });
 
   it("waits between a send's posts as the Slack SDK does, up to twice as long at random", async () => {
@@ -1174,12 +1261,10 @@ describe("sending", () => {
 
   it("gives a request that sends a file more time, by the file's size", async () => {
     const { fake, channel, dir } = await connect({}, { timeout: 300, retryConfig: { retries: 0 } });
-    // The upload takes 700 ms: longer than the request timeout, shorter than its time for 200 kB (a minute for each 5 MB).
     fake.uploadDelay = 700;
     writeFileSync(join(dir, "big.bin"), Buffer.alloc(200_000, 1));
     expect(await channel.call("files.uploadV2", { channel_id: GENERAL.id, file: join(dir, "big.bin"), filename: "big.bin" })).toMatchObject({ ok: true });
     expect(fake.uploads.get("F0UPLOAD1")).toHaveLength(200_000);
-    // A small file gets little more time.
     writeFileSync(join(dir, "small.txt"), "all green");
     await expect(channel.call("files.uploadV2", { channel_id: GENERAL.id, file: join(dir, "small.txt"), filename: "small.txt" })).rejects.toThrow(/timeout of 30\dms exceeded/);
   });
@@ -1222,7 +1307,6 @@ describe("sending", () => {
 
   it("keeps a bare @name as text also when it is the name of a person the channel has seen", async () => {
     const { fake, channel, receive } = await connect();
-    // Alice's message makes her name known to the Slack SDK.
     await receive(message({ text: "hi" }));
     await channel.send("slack:#C0GENERAL", "ask @alice or @Alice, or <slack:@U0ALICE>", "tool:1");
     expect(fake.called("chat.postMessage")[0]!.params.markdown_text).toBe("ask @alice or @Alice, or <@U0ALICE>");
@@ -1238,13 +1322,10 @@ describe("Slack typing", () => {
     fake.route("assistant.threads.setStatus", () => ({}));
     const working = channel.working!;
     expect(working.every).toBe(90_000);
-    // A reply in a thread: the thread's first message, looked up once.
     await working.show("slack:#C0GENERAL/1793080261.000100");
     await working.show("slack:#C0GENERAL/1793080261.000100");
     await working.stop!("slack:#C0GENERAL/1793080261.000100");
-    // A message with no thread yet: under it.
     await working.show("slack:#C0GENERAL/1793080262.000100");
-    // A place alone: nothing.
     await working.show("slack:#C0GENERAL");
     const status = (thread_ts: string, status: string) => ({ channel_id: GENERAL.id, thread_ts, status });
     expect(fake.called("assistant.threads.setStatus").map((call) => call.params)).toEqual([
@@ -1254,13 +1335,11 @@ describe("Slack typing", () => {
       status("1793080262.000100", "is working…"),
     ]);
     expect(fake.called("conversations.replies")).toHaveLength(2);
-    // Through a Slack client of its own, with the bot token.
     expect(fake.called("assistant.threads.setStatus").map((call) => call.auth)).toEqual(Array(4).fill(`Bearer ${BOT_TOKEN}`));
     fake.route("assistant.threads.setStatus", () => ({ ok: false, error: "missing_scope" }));
     await expect(working.show("slack:#C0GENERAL/1793080262.000100")).rejects.toThrow("missing_scope");
   });
 
-  // Codex's review: a 429 on the status, with Retry-After 1, paused the SDK client's queue and held up a send by 1 s.
   it("fails at once when Slack says too many requests, tries once, and never holds up a send", async () => {
     const { fake, channel } = await connect();
     fake.post(GENERAL.id, { user: ALICE.id, text: "release plan?", ts: TS });
@@ -1273,7 +1352,6 @@ describe("Slack typing", () => {
     await sent;
     expect(Date.now() - started).toBeLessThan(800);
     expect(fake.called("assistant.threads.setStatus")).toHaveLength(1);
-    // The thread lookup too: tried once.
     fake.fail("conversations.replies", 429, 1, 1);
     await expect(working.show("slack:#C0GENERAL/1793080299.000100")).rejects.toThrow("rate-limit");
     expect(fake.called("conversations.replies").filter((call) => call.params.ts === "1793080299.000100")).toHaveLength(1);

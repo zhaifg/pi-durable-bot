@@ -1,14 +1,12 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname } from "node:path";
+import { dirname, resolve } from "node:path";
 
-/** Expand a leading "~/". */
 export function expandHome(path: string): string {
   return path === "~" ? homedir() : path.startsWith("~/") ? `${homedir()}/${path.slice(2)}` : path;
 }
 
-/** Read KEY=value lines and return only the asked keys. Values are never logged. */
 export function readSecrets(path: string, keys: readonly string[]): Record<string, string> {
   const file = expandHome(path);
   const values: Record<string, string> = {};
@@ -22,15 +20,8 @@ export function readSecrets(path: string, keys: readonly string[]): Record<strin
   return values;
 }
 
-/** The comment line a password page writes with its values, which says which submission wrote them. */
 export const CLAIM_LINE = "# pots-secret-claim: ";
 
-/**
- * Set KEY=value lines in a file readable only by this user: keys already there are replaced, other lines are kept.
- * Written whole: to a part file next to it first, then renamed, so a crash leaves the old file or the new one. With a
- * claim, a comment line names it in the same write; readers skip comment lines. The lines of other claims stay: another
- * submission may not have recorded its outcome yet, and removes its own line once it has (removeClaim).
- */
 export function writeSecrets(path: string, values: Record<string, string>, claim?: string): void {
   const file = expandHome(path);
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
@@ -42,7 +33,6 @@ export function writeSecrets(path: string, values: Record<string, string>, claim
   writeWhole(file, [...kept, ...Object.entries(values).map(([key, value]) => `${key}=${value}`), ...(claim === undefined ? [] : [`${CLAIM_LINE}${claim}`])]);
 }
 
-/** Take a claim's comment line out of a file that writeSecrets wrote, once the claim's outcome is recorded. */
 export function removeClaim(path: string, claim: string): void {
   const file = expandHome(path);
   if (!existsSync(file)) return;
@@ -51,16 +41,48 @@ export function removeClaim(path: string, claim: string): void {
   if (kept.length < lines.length) writeWhole(file, kept);
 }
 
-/** Write a file whole and readable only by this user: to a part file next to it, then renamed. */
 function writeWhole(file: string, lines: readonly string[]): void {
-  const text = lines.join("\n");
-  const part = `${file}.${randomBytes(6).toString("hex")}.part`;
+  writePrivateFile(file, `${lines.join("\n")}\n`);
+}
+
+export function writePrivateFile(file: string, text: string): void {
+  const target = linkTarget(file);
+  mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+  const part = `${target}.${randomBytes(6).toString("hex")}.part`;
   try {
-    writeFileSync(part, `${text}\n`, { mode: 0o600 });
+    writeFileSync(part, text, { mode: 0o600 });
     chmodSync(part, 0o600);
-    renameSync(part, file);
+    renameSync(part, target);
   } catch (error) {
     rmSync(part, { force: true });
     throw error;
   }
+}
+
+function realFolder(folder: string): string {
+  try {
+    return realpathSync(folder);
+  } catch {
+    return folder;
+  }
+}
+
+function linkTarget(file: string): string {
+  let path = file;
+  for (let links = 0; ; links++) {
+    let link: string;
+    try {
+      if (!lstatSync(path).isSymbolicLink()) return path;
+      link = readlinkSync(path);
+    } catch {
+      return path;
+    }
+    if (links >= 40) throw new Error(`${file}: too many symbolic links`);
+    // The kernel resolves a link from the folder it found the link in: https://man7.org/linux/man-pages/man7/path_resolution.7.html
+    path = resolve(realFolder(dirname(path)), link);
+  }
+}
+
+export function writeState(file: string, state: unknown, indent?: number): void {
+  writePrivateFile(file, `${JSON.stringify(state, null, indent)}\n`);
 }

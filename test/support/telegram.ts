@@ -1,35 +1,27 @@
-import { createServer } from "node:http";
+import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-
-// A small Bot API server for the Telegram channel's tests, and updates in the shape Telegram sends them.
 
 export const TOKEN = "123456:TEST-token-that-must-not-leak";
 export const BOT = { id: 999, is_bot: true, first_name: "Pots", username: "pots_test_bot" };
 
 interface Call {
   method: string;
-  /** The JSON body, or the text fields of a multipart body. */
   params: Record<string, unknown>;
-  /** The files of a multipart body, by field name. */
   files: Record<string, { name: string; text: string }>;
 }
 
 type Answer = { ok: true; result: unknown } | { ok: false; error_code: number; description: string; parameters?: { retry_after?: number; migrate_to_chat_id?: number } };
+type Scripted = Answer | ((response: ServerResponse) => unknown);
 
-/**
- * Answers as Telegram does for the methods the tests use. Updates stay until getUpdates asks from an offset past
- * them; getUpdates waits for one, as a long poll does, until the client gives up. Every call is recorded.
- */
 export async function fakeTelegram() {
   const calls: Call[] = [];
   let updates: { update_id: number }[] = [];
   let wake: (() => void) | undefined;
-  const scripted = new Map<string, Answer[]>();
-  /** Files on the file host, by file_path. */
+  const scripted = new Map<string, Scripted[]>();
   const files = new Map<string, Uint8Array>();
   let nextMessage = 500;
 
-  const answer = async (method: string, params: Record<string, any>, closed: Promise<void>): Promise<Answer> => {
+  const answer = async (method: string, params: Record<string, any>, closed: Promise<void>): Promise<Scripted> => {
     const next = scripted.get(method)?.shift();
     if (next) return next;
     switch (method) {
@@ -37,7 +29,7 @@ export async function fakeTelegram() {
         return { ok: true, result: BOT };
       case "getUpdates": {
         updates = updates.filter((update) => update.update_id >= (params.offset ?? 0));
-        if (updates.length === 0) await Promise.race([new Promise<void>((resolve) => (wake = resolve)), closed]);
+        if (updates.length === 0 && params.timeout > 0) await Promise.race([new Promise<void>((resolve) => (wake = resolve)), closed, new Promise((resolve) => setTimeout(resolve, params.timeout * 1_000).unref())]);
         return { ok: true, result: updates };
       }
       case "sendMessage":
@@ -98,6 +90,7 @@ export async function fakeTelegram() {
     }
     calls.push(call);
     const result = await answer(call.method, call.params, closed);
+    if (typeof result === "function") return void result(response);
     if (!response.destroyed) response.writeHead(result.ok ? 200 : (result.error_code ?? 400), { "content-type": "application/json" }).end(JSON.stringify(result));
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -106,13 +99,11 @@ export async function fakeTelegram() {
     url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     calls,
     files,
-    /** Updates that come with the next getUpdates. */
     push(...more: { update_id: number }[]) {
       updates.push(...more);
       wake?.();
     },
-    /** The next answers to a method, instead of the usual one. */
-    script(method: string, ...answers: Answer[]) {
+    script(method: string, ...answers: Scripted[]) {
       scripted.set(method, [...(scripted.get(method) ?? []), ...answers]);
     },
     async close() {
@@ -121,8 +112,6 @@ export async function fakeTelegram() {
     },
   };
 }
-
-// Updates as Telegram sends them, written from the Bot API's Update and Message objects.
 
 const alice = { id: 111, is_bot: false, first_name: "Alice", last_name: "Smith", username: "alice", language_code: "en" };
 const bob = { id: 222, is_bot: false, first_name: "Bob" };
@@ -164,7 +153,6 @@ export const updates = {
     update_id: 1009,
     message_reaction: { chat: team, message_id: 20, user: alice, date: date + 70, old_reaction: [], new_reaction: [{ type: "emoji", emoji: "👍" }] },
   },
-  // A group that became a supergroup: a service message in each chat. The new one comes on behalf of the supergroup.
   upgradedGroup: {
     update_id: 1020,
     message: { message_id: 30, from: alice, chat: { id: -5500, title: "Old team", type: "group" }, date: date + 90, migrate_to_chat_id: -100500 },

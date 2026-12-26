@@ -35,11 +35,11 @@ on the AI subscription you already pay for.
 
 ## Send it a job
 
-Ask from your phone, and it only bothers you when it has to. 10+ companies use it too.
+Ask from your phone, and it only bothers you when it has to. 30+ companies use it too.
 
 ## The chat apps you already use
 
-Slack, Discord, Telegram, Feishu/Lark and WeChat, with Microsoft Teams and WhatsApp as previews; QQ is next. It also gets an email address of its own. [What works where](#channels).
+Slack, Discord, Telegram, Feishu/Lark and WeChat, with Microsoft Teams and WhatsApp as previews; QQ is next. It also gets an email address of its own, and takes part in Google Meet calls. [What works where](#channels).
 
 <p align="center"><img src="docs/media/chat-apps.webp" width="900" alt="Tell it which app. It sets itself up there: Slack, Discord, Telegram, Feishu/Lark, WeChat, Teams (preview) and WhatsApp (preview). One bot in several apps at once, one memory across all of them."></p>
 
@@ -74,9 +74,9 @@ It picks up where it stopped after a crash, waits out outages and spent usage li
 
 <p align="center"><img src="docs/media/keeps-going.webp" width="900" alt="Left: the bot says I am stuck: my model's usage limit is reached. I will carry on by myself at about 15:00 (GMT+11). After 15:00 it sends the weekly report. Right: at a $5.00 API top-up with Visa ending 4242, the bot asks OK to pay?, the person says ok, go, and it is paid after the OK."></p>
 
-It works on a locked Windows PC too.
+It works on a locked Windows PC too, or on a locked Mac if you [let it use your Mac login](docs/computer.md).
 
-<p align="center"><img src="docs/media/windows.webp" width="900" alt="Got a Windows PC? Leave it locked and go out. 1: it unlocks it with your PIN. 2: it does the job, here installing an app. 3: it locks it again. Windows asks for admin once, at install, and its screen on your phone works there too."></p>
+<p align="center"><img src="docs/media/windows.webp" width="900" alt="Got a Windows PC? Leave it locked and go out. 1: it unlocks it with your PIN. 2: it does the job, here installing an app. 3: it locks it again. Windows asks for admin once, during setup, and its screen on your phone works there too."></p>
 
 ## Open and yours
 
@@ -85,13 +85,13 @@ Grok Bot, OpenAI dots, Claude Duet, Claude Tag and Meta Muse are closed products
 | | pi-durable-bot | Grok Bot (SpaceXSI) | dots (OpenAI) | Claude Duet (Anthropic) | Claude Tag (Anthropic) | Muse (Meta) |
 |---|---|---|---|---|---|---|
 | **Source code** | Open, MIT | Closed | Closed | Closed | Closed | Closed |
-| **Where it runs** | Your server, your VM, your office box | SpaceXSI's cloud | OpenAI's cloud | Anthropic's cloud | Anthropic's cloud | Meta's cloud |
-| **Model** | Any: your subscription login, 40+ providers, or a local model | Grok | OpenAI's | Claude | Claude | Meta's |
-| **Where you talk to it** | Slack, Discord, Telegram, Feishu and Lark, personal WeChat, email (its own address), Microsoft Teams and WhatsApp (previews); QQ next ([Channels](#channels)) | Desktop and mobile apps, X; Slack and Teams for team bots | ChatGPT, Slack, Teams | Its own app | Slack | Web, mobile app, WhatsApp |
+| **Where it runs** | Your server, your VM, your office box | SpaceXSI's cloud; your desktop if you allow | OpenAI's cloud; your computer optional | Anthropic's cloud; the Mac app can use apps you allow | Anthropic's cloud; optional self-hosted runners, the service stays hosted | Meta's cloud; the Mac app can use what you allow |
+| **Model** | Any: your subscription login, 40+ providers, or a local model | SpaceXSI picks per task; no model picker | OpenAI's | Claude | Claude | Meta's |
+| **Where you talk to it** | Slack, Discord, Telegram, Feishu and Lark, personal WeChat, email (its own address), Microsoft Teams, WhatsApp and Google Meet calls (previews); QQ next ([Channels](#channels)) | Desktop and mobile apps, Apple Watch, X; Slack and Teams for team bots | ChatGPT, Slack, email; texting in beta | Its own app (iOS, Android, Mac) and the web | Slack | Muse app, WhatsApp, Instagram, Messenger, Facebook |
 | **Your data** | Stays on your machine, in each bot's folder | Sent to SpaceXSI | Sent to OpenAI | Sent to Anthropic | Sent to Anthropic | Sent to Meta |
 | **Custom work** | Anything. Change the code, add tools, connect your own systems | What the vendor allows | What the vendor allows | What the vendor allows | What the vendor allows | What the vendor allows |
 
-<sub>The other products as their makers described them in public, November 2026 (Grok Bot's maker and where you talk to it, December 2026); they may have changed since. Grok Bot, dots, Claude Duet, Claude Tag and Muse are products of SpaceXSI (formerly xAI), OpenAI, Anthropic and Meta. pi-durable-bot is not affiliated with any of them.</sub>
+<sub>The other products as their makers described them on their own public pages, checked 14 December 2026; they may have changed since. Your data: with a local model for the agent and the judge, nothing leaves your machine; with a hosted model, requests go to the provider you chose. Grok Bot, dots, Claude Duet, Claude Tag and Muse are products of SpaceXSI (formerly xAI), OpenAI, Anthropic and Meta. pi-durable-bot is not affiliated with any of them.</sub>
 
 **Any model.** Log in once with a subscription you already pay for, use an API key from any of the 40+ providers [pi](https://github.com/earendil-works/pi) supports, point it at any OpenAI-compatible endpoint (vLLM, SGLang, a proxy), or run a local model with Ollama, LM Studio or llama.cpp. The bot uses pi's own model layer, so every model pi can use, the bot can use. With a local model for the agent and the judge, nothing leaves your machine. You are not locked to one model vendor.
 
@@ -112,7 +112,7 @@ Most AI bots are a command line with a chat bubble. You @ them, they answer, the
 | **What it remembers** | This thread, maybe | One long memory across every channel, kept on disk |
 | **How it works** | Calls the tools someone wired in | Writes and runs its own code on its own computer |
 | **What happens later** | Nothing | It sets its own reminders and comes back |
-| **After a crash** | Starts over, or sends twice | Picks up where it stopped. Never sends the same message twice on Slack. A crash at the moment of a send can send it twice on Telegram, Teams, WeChat and WhatsApp, on Discord when the bot is back more than a few minutes later, on Feishu and Lark more than an hour later, and on email with a mail server that keeps no copy in Sent ([see why](docs/status.md)) |
+| **After a crash** | Starts over, or sends twice | Picks up where it stopped. A bot's message never goes out twice. When the app cannot say whether one went out, the bot decides whether to say it again ([see why](docs/status.md)) |
 
 ## What it does
 
@@ -127,7 +127,7 @@ It is woken in three ways, the same three ways a person notices work:
 | | Like a coworker who... | How |
 |---|---|---|
 | **Someone asks** | gets a message or an @ | A mention or a DM wakes it at once |
-| **It notices** | overhears something that is their job | Every message that does not mention it comes to it too, and it decides itself whether it is about its work. You can also set a judge that reads these messages first and asks two questions: *is this about me?* and *should I respond?* It sees the bot's own list of responsibilities. The judge is a fast classifier such as TypeSafe's Jev, a local model, or the bot's own model |
+| **It notices** | overhears something that is their job | Every message that does not mention it comes to it too, and it decides itself whether it is about its work. You can also set a judge that reads these messages first and asks two questions: *is this about me?* and *should I respond or act?* It sees the bot's own list of responsibilities. The judge is a fast classifier such as TypeSafe's Jev, a local model, or the bot's own model |
 | **It looks around** | looks around now and then, unasked, and keeps promises | A few times a day a helper of its own looks for what you would want to know or have done, with its memory, the message log and its tools, and tells the bot only when it finds something. The bot also sets its own timed wakes and routines: "check Acme's pricing every Monday", "follow up at 5 pm" |
 
 Being woken is not the same as speaking. Each time, the agent reads the log and decides if it should say anything, where, and when. Most of the time the right answer is to stay quiet.
@@ -138,11 +138,11 @@ It has a real machine with a shell, files, the internet, and a screen it uses li
 
 This is **code mode**: the agent gets a few general tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `screen`) plus three channel actions (`send`, `react`, `call`), and builds the rest itself. One more tool, `task`, hands work to its helpers (below). With `codemode`, pi's code mode, it writes a JavaScript script that calls these tools and the tools of [MCP servers](docs/computer.md#mcp-servers) in a sandbox; only what the script returns comes back to it.
 
-More in [docs/computer.md](docs/computer.md): `grep` and `find`, the screen and who holds it, masked secrets, Windows' administrator commands and lock screen, and a systemd scope per command on Linux.
+More in [docs/computer.md](docs/computer.md): `grep` and `find`, the screen and who holds it, masked secrets, Windows' administrator commands, the lock screen on Windows and macOS, and a systemd scope per command on Linux.
 
 ### 👥 Its own helpers
 
-Longer work does not keep it from talking. With its `task` tool the bot starts **children**: agents that work in the background with `read`, `write`, `edit`, `bash`, `grep`, `find`, `screen`, `codemode` and `task`, without the channel actions, on a brief it writes for them. It answers the person first, hands the work to a child, and stays free for the next message.
+Longer work does not keep it from talking. With its `task` tool the bot starts **children**: agents that work in the background with `read`, `write`, `edit`, `bash`, `grep`, `find`, `screen`, `codemode` and `task`, without the channel actions, on a brief it writes for them. It answers the person first, hands the work to a child, and stays free for the next message. When it runs a long command itself, a person's message still reaches it: after 10 seconds the command moves to the background and runs on, and the bot hears when it ends.
 
 It works like a [pi](https://github.com/earendil-works/pi) session: it reads `AGENTS.md` and uses [Agent Skills](https://agentskills.io) from the same places pi does, so the skills you give pi, the bot can use too. Screenshots and photos are shrunk to fit the model, as in pi.
 
@@ -158,7 +158,7 @@ Some things do not fit in a chat message. For a plan, a report or a dashboard, t
 
 - **Buttons and forms in the chat.** On Slack and Discord the bot sends the platform's own buttons, menus and forms; on Telegram, inline buttons; on Teams, Adaptive Cards; on Feishu and Lark, cards with buttons and forms.
 - **A password page for secrets.** When the bot needs an API key from you, it sends a one-time link to a page of Pots' own. You type the key there. It goes into a file in the secrets folder, never into the chat, the log or a trace.
-- **A desktop page for the steps only you can do.** When a sign-in, a CAPTCHA or an approval needs you, the bot sends a one-time link. On your phone or computer you see its whole screen, do the step, and press Done; the bot is woken with your note and carries on.
+- **A desktop page for the steps only you can do.** When a sign-in, a CAPTCHA or an approval needs you, the bot sends a one-time link. You control the whole desktop. On a phone, start at the field the bot marked or pick a spot on a preview. Press Done to hand it back; the bot is woken with your note and carries on.
 - **A login page for models.** When a model login expires, or you want another model or a judge, the bot sends a one-time link.
 - **No public address needed.** The first link starts a Cloudflare Quick Tunnel, so pages work from a laptop behind a home router.
 
@@ -180,7 +180,7 @@ More in [docs/memory.md](docs/memory.md): what a memory file holds, the tidy, an
 
 ### 🛟 Durable by design
 
-Built on [pi-durable](https://github.com/earendil-works/pi), every step is journaled. Kill the process in the middle of a task and it continues after restart. Every incoming event is written to disk before it is acknowledged. Every outgoing message carries a send ID, and after a crash the bot checks whether the message already went out before it sends again, where the platform lets it (Slack; Discord, Feishu and Lark for a while; email where the server keeps a copy in Sent; see [Status](docs/status.md)). Messages to one place go out in the order the bot sent them, each once the one before it is posted, so a reply in several messages reads in order; sends to other places do not wait.
+Built on [pi-durable](https://github.com/earendil-works/pi), every step is journaled. Kill the process in the middle of a task and it continues after restart. Every incoming event is written to disk before it is acknowledged. Every message the bot sends carries a send ID and goes out at most once: when a crash hides whether it went out, Pots looks for it where the platform lets it (Slack, email), and else the bot decides (see [Status](docs/status.md)). Messages to one place go out in the order the bot sent them, each once the one before it is posted or has failed, so a reply in several messages reads in order; sends to other places do not wait. A message sent to a person, not to a place, has a line of its own: on Telegram, one to a person (`telegram:@123`) and one to their chat (`telegram:#123`) can arrive in either order.
 
 ### When the model cannot answer
 
@@ -196,7 +196,9 @@ One bot can be in several chat apps at once, with one memory. Tell it which app 
 
 **Email.** The bot gets an email address of its own, like a new coworker: a free one from AgentMail, or one on your own domain. Forward it an email to work on, or copy it when you set a meeting time with someone, and it answers everyone. It wakes only for the people you allow.
 
-The bot also talks with you in the terminal of its computer (`pots chat`). QQ is next. Want another app? [Open an issue](https://github.com/Crokily/pi-durable-bot/issues/new). Each app is one adapter in [`src/channels/`](src/channels); the core stays the same.
+**Google Meet** (preview). Send the bot the link of a call and it takes part: it hears who says what, sees the call, speaks, types, reacts and presents. [Meetings](docs/meetings.md).
+
+The bot also talks with you on its computer, in a terminal (`pots chat`) or in a browser (`pots chat --browser`, or `--link` for another device). QQ is next. Want another app? [Open an issue](https://github.com/Crokily/pi-durable-bot/issues/new). Each app is one adapter in [`src/channels/`](src/channels); the core stays the same.
 
 Every app side by side, with what each one cannot do and how it connects: [docs/channels.md](docs/channels.md).
 
@@ -217,18 +219,18 @@ On Windows, in PowerShell:
 irm https://pots.sh/install.ps1 | iex
 ```
 
-The script installs Node.js 24 when you do not have it, only for Pots (your own Node.js stays as it is), and on Windows also Git for Windows. Then it starts `pots init`. Read the scripts first if you like: [install.sh](scripts/install.sh), [install.ps1](scripts/install.ps1). To update Pots later, run the same line again.
+The script installs Node.js 24 when you do not have it, only for Pots (your own Node.js stays as it is), and on Windows also Git for Windows. Then it starts `pots init`, which opens the setup page in your browser; on a server, it gives a link with a QR code for your phone. Read the scripts first if you like: [install.sh](scripts/install.sh), [install.ps1](scripts/install.ps1). To update Pots later, run `pots update`.
 
 Questions or stuck? Ask in [our Discord](https://discord.gg/xuEDHaRts3). A Pots bot answers there too.
 
 You have Node.js 24 or newer already? Then `npm install -g pi-durable-bot` and `pots init` do the same (on Windows, with [Git for Windows](https://git-scm.com/download/win)).
 
-`pots init` asks you to accept that the bot gets full control of the computer, then two things, in the language of your computer (English, Chinese or Brazilian Portuguese):
+`pots init` starts the gateway as a background service (it starts again by itself: at login on macOS and Windows, at boot on Linux; if Linux does not let Pots turn that on, Pots stops when you log out, and `pots init` prints the one command that keeps it on) and opens the setup page in your browser. On a computer without a desktop, such as a server over SSH, it asks where you set up: a link for your phone or another device (through the computer's public address or a Quick Tunnel, with a QR code), a link on your local network (when the computer has a private address there), or this terminal. `pots init --link` gives the link at once; `pots init --terminal` sets up in the terminal. The page asks you to accept that the bot gets full control of the computer, then two things, in your language (English, Chinese or Brazilian Portuguese):
 
 1. **Its AI.** Sign in with the subscription that you pay for: ChatGPT, Claude, Google AI Pro or Ultra (Gemini, through Antigravity), GitHub Copilot, Grok, Kimi and more. Or use an API key, or a local model (Ollama, LM Studio, llama.cpp). An AI that is signed in on this computer already comes first.
 2. **Its name.**
 
-Then the gateway starts as a background service (it starts again by itself: at login on macOS and Windows, at boot on Linux). On Windows, Windows asks once whether to let Pots make changes: with Yes, the bot runs administrator commands without a prompt each time, as sudo without a password does on Linux. Your bot then finishes the setup with you in the terminal, in two steps. First the screen: it checks that it can use the screen and walks you through any permission it needs, such as Screen Recording and Accessibility on a Mac. On a server with no desktop, it works without a screen and asks you before it sets one up. Then your chat app: tell it which one, and it sets it up itself, with what the computer has, such as your accounts in its browser and your password manager. For your groups, it also sets up a decision model, such as Jev, so that it reads every message but wakes only for those about its work. It does the clicks in its browser itself, such as Allow and the admin's approval of its app: that you chose the app is your OK. It asks you only for what it cannot do, like a code that comes to your phone. Leave with Ctrl+C; come back with `pots chat`. When the setup is done, it asks what you want it to do.
+Then the bot runs, and the page becomes your chat with it. Your bot finishes the setup with you there, in two steps. First the screen: it checks that it can use the screen and walks you through any permission it needs, such as Screen Recording and Accessibility on a Mac. On Windows, Windows asks once whether to let Pots make changes: with Yes, the bot runs administrator commands without a prompt each time, as sudo without a password does on Linux. On a server with no desktop, it works without a screen and asks you before it sets one up. Then your chat app: tell it which one, and it sets it up itself, with what the computer has, such as your accounts in its browser and your password manager. For your groups, it also sets up a decision model, such as Jev, so that it reads every message but wakes only for those about its work. It does the clicks in its browser itself, such as Allow and the admin's approval of its app: that you chose the app is your OK. It asks you only for what it cannot do, like a code that comes to your phone; a key you type into a form in the chat goes into a file on the computer, not into the chat. Close the page when you like; come back with `pots chat --browser`, `pots chat --link` for another device, or `pots chat` in a terminal. When the setup is done, it asks what you want it to do.
 
 It works in the places it is in, like a new hire who is added to the right channels. On Slack it can also join public channels and create channels itself; a private channel needs an invite.
 
@@ -236,19 +238,24 @@ To add another bot, ask a bot you have to make one, or run `pots bot new <name> 
 
 | Command | What it does |
 |---|---|
-| `pots init` | Set up your first bot, or another one |
+| `pots init` | Set up your first bot, or another one, on a page in your browser; `--link` prints a link with a QR code for another device, `--terminal` sets up in this terminal |
 | `pots login` | Sign in to models and judges, or add API keys or local servers, one after another, for every bot on this computer; `--list` shows what can be used; `--link` prints a link to a login page instead, for a person on any device |
 | `pots mcp add \| remove \| list \| login \| logout` | The [MCP servers](docs/computer.md#mcp-servers) of every bot on this computer, and sign-ins to them |
-| `pots chat` | Talk to a bot in this terminal |
-| `pots status` | The gateway, the service and each bot |
-| `pots service install \| uninstall \| restart \| logs` | The gateway as a background service: launchd on macOS, systemd on Linux (`--system` for a server), Task Scheduler on Windows. `restart` waits until the new gateway runs, then says its version and which bots run |
+| `pots chat` | Talk to a bot in this terminal; `--browser` opens the same chat in this computer's browser, `--link` prints a link to it with a QR code for another device |
+| `pots status` | The gateway, the service, each bot and any available update |
+| `pots service install \| uninstall \| restart \| logs` | The gateway as a background service: launchd on macOS, systemd on Linux (`--system` for a server), Task Scheduler on Windows. `install` and `restart` wait until the new gateway runs, then say its version and which bots run |
+| `pots update [<version>]` | Update Pots to the newest version on npm, or the one you name, and restart its service |
 | `pots start` | Run the gateway in this terminal instead |
 | `pots bot new \| list` | Create and list bots |
 | `pots trace` | What a bot did: its last wakes, or one wake from the events to its run, the runs of the children it started, and the messages it sent, with how much of each model request the provider's prompt cache served |
 | `pots admin <command>` | Windows: run a command as administrator without Windows' prompt; `--check` says whether it works, `--setup` asks Windows for it once |
 | `pots children [--stop <id> \| --stop-all]` | The children a bot started for longer work, with each one's thinking level, the model the bot chose for it, and what each one that works does now, or stop them |
 
-To upgrade, run the install line again. If you installed with npm, run `npm install -g pi-durable-bot@latest`, then `pots service restart`. To remove it, run `pots service uninstall`, then, if you installed with npm, `npm uninstall -g pi-durable-bot`. The bots stay in `~/.pots/` until you delete that folder, and so does the Node.js that the install line put there.
+To upgrade, run `pots update`. It builds the new version beside the old one, which stays until the new one is whole. If an update breaks off, run it again. If `pots` does not run, or is too old to have that command, run the install line again.
+
+Pots checks npm once a day. It sends only the package name. `pots status` shows an update when Pots finds one. The first bot you DM can mention it in your conversation if it would help you. With your OK, it updates Pots and restarts all the bots here. If you say "not now" or don't reply, it leaves it there, even if more versions come out. Pots offers another update only after you upgrade and at least a week after the last offer.
+
+To remove it, run `pots service uninstall`, then, if you installed with npm, `npm uninstall -g pi-durable-bot`. The bots stay in `~/.pots/` until you delete that folder, and so does the Node.js that the install line put there. Outside it stay the `PATH` entry that the install line added (in your shell's files on macOS and Linux), npm's cache and, on Linux, lingering (an administrator turns it off with `loginctl disable-linger <user>`). Keep `~/.pi/`: it is pi's own folder, with your model logins.
 
 ### Choose the models
 
@@ -264,6 +271,14 @@ The bot uses [MCP](https://modelcontextprotocol.io) servers through pi's own MCP
 
 More in [docs/computer.md](docs/computer.md#mcp-servers): the `pots mcp` commands and sign-ins.
 
+## Community projects
+
+Made by other people, not part of Pots. They can read your bots' chats and use your SSH keys, so run only what you trust.
+
+- [Herbotz](https://github.com/hertz-hwang/herbotz) by hertz-hwang: a native Mac app for the bots on your Mac and your SSH servers. Talk to them, read their chats in other apps, and edit their settings and memory.
+
+Made something for Pots? Show it in [our Discord](https://discord.gg/xuEDHaRts3).
+
 ## How it decides to act
 
 ```mermaid
@@ -273,7 +288,7 @@ flowchart LR
   F -- no --> X[Only logged:<br/>who, where, when]
   F -- yes --> M{Mention or DM?}
   M -- yes --> W[Wake the agent]
-  M -- no --> J{Judge, if set:<br/>about me?<br/>need to respond?}
+  M -- no --> J{Judge, if set:<br/>about me?<br/>need to respond or act?}
   J -- yes --> W
   J -- no --> Q[Stay quiet, remember it]
   T[Its own timers] --> W
@@ -337,8 +352,8 @@ flowchart LR
 
 | Layer | Job |
 |---|---|
-| Channel adapter | One per channel account. Translates events in and actions out, backfills what it missed. Platform concepts never leave this layer. |
-| Gateway core | Inbox, message log, waker and outbox. The same for every platform. |
+| Channel adapter | One per channel account. Translates events in and actions out, reports when its connection is lost and back, and reads what it missed. Platform concepts never leave this layer. |
+| Gateway core | Inbox, message log, waker, outbox and the channels' connections. The same for every platform. |
 | Bot | Identity, persona, responsibilities, notes, timers, workspace and one long conversation. |
 | Agent | [pi-durable](https://github.com/earendil-works/pi): runs the model, journals every step, owns the tools. |
 
@@ -360,7 +375,7 @@ npm install
 npm run pots -- status    # the pots command, straight from src/ (Node 24 runs TypeScript)
 npm run check             # type check
 npm test                  # tests, including a real gateway with a fake model
-npm run tla               # the TLA+ models of the inbox, outbox, waker and a model that fails (needs Java and tla2tools.jar)
+npm run tla               # the TLA+ models of the inbox, outbox, waker, timers and routines, and a model that fails (needs Java and tla2tools.jar)
 ```
 
 `npm run build` writes the JavaScript that the npm package ships to `dist/`. Set `POTS_HOME` to try things without touching `~/.pots/`. With `OTEL_EXPORTER_OTLP_ENDPOINT` set, the gateway also sends its traces to any OpenTelemetry tool (Jaeger, Grafana Tempo, Honeycomb). Tests, the TLA+ models and traces in detail: [docs/development.md](docs/development.md). Coding agents: read [AGENTS.md](AGENTS.md); to open an issue or a pull request, also [CONTRIBUTING.md](CONTRIBUTING.md). Agents that set Pots up for someone: read [docs/for-agents.md](docs/for-agents.md).

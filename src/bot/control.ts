@@ -2,15 +2,10 @@ import { existsSync, unlinkSync } from "node:fs";
 import { chmod } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 
-/** Windows uses a named pipe, which is not a file. */
-const pipe = process.platform === "win32";
+const usesNamedPipe = process.platform === "win32";
 
 export type Route = (body: Record<string, unknown>) => Promise<unknown>;
 
-/**
- * The bot's local command line endpoint: HTTP on a Unix socket in the bot folder, readable only by its owner, or on a
- * named pipe on Windows. The `pots` command talks to it. Tokens stay in this process.
- */
 export class ControlServer {
   readonly #path: string;
   readonly #routes: Record<string, Route>;
@@ -22,7 +17,7 @@ export class ControlServer {
   }
 
   async start(): Promise<void> {
-    if (!pipe && existsSync(this.#path)) unlinkSync(this.#path);
+    if (!usesNamedPipe && existsSync(this.#path)) unlinkSync(this.#path);
     const server = createServer((request, response) => {
       void (async () => {
         let status = 200;
@@ -36,17 +31,30 @@ export class ControlServer {
           payload = { ok: true, result: (await route(await readJson(request))) ?? null };
         } catch (error) {
           if (status === 200) status = 400;
-          payload = { ok: false, error: error instanceof Error ? error.message : String(error) };
+          const code = (error as { controlCode?: unknown } | undefined)?.controlCode;
+          payload = { ok: false, error: error instanceof Error ? error.message : String(error), ...(typeof code === "string" ? { code } : {}) };
         }
         response.writeHead(status, { "content-type": "application/json" });
         response.end(JSON.stringify(payload));
       })();
     });
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(this.#path, () => resolve());
-    });
-    if (!pipe) await chmod(this.#path, 0o600);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        // A new socket file has all permissions but those the umask turns off: https://man7.org/linux/man-pages/man7/unix.7.html
+        const umask = usesNamedPipe ? undefined : process.umask(0o177);
+        try {
+          server.listen(this.#path, () => resolve());
+        } finally {
+          if (umask !== undefined) process.umask(umask);
+        }
+      });
+      if (!usesNamedPipe) await chmod(this.#path, 0o600);
+    } catch (error) {
+      server.close();
+      if (!usesNamedPipe && existsSync(this.#path)) unlinkSync(this.#path);
+      throw error;
+    }
     this.#server = server;
   }
 
@@ -55,7 +63,7 @@ export class ControlServer {
     if (!server) return;
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    if (!pipe && existsSync(this.#path)) unlinkSync(this.#path);
+    if (!usesNamedPipe && existsSync(this.#path)) unlinkSync(this.#path);
   }
 }
 

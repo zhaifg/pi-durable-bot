@@ -112,7 +112,9 @@ In a channel, a reply in a thread is `/v3/conversations/<channel ID>;messageid=<
 
 **When someone clicks.** Pots answers Teams at once (the person sees "OK" briefly) and wakes you straight away, not through the judge, as an `interaction` event: which button (its title and verb), its data with the input values, and who clicked. An older `Action.Submit` button comes the same way. The whole activity is the event's raw data.
 
-**Mark the question answered.** Anyone who sees the card can click, and a click is not an answer until you decide it counts. When it counts, change the card with `call` `PUT /v3/conversations/<conversation ID>/activities/<message ID>`: the same card with the answer in a `TextBlock` and no `actions`. Until you change it, the buttons stay, and a click days later still wakes you.
+**Single-use buttons.** When the first click counts, use a new message for the question. Anyone who can wake you can answer. Prefix each `Action.Execute` button's own, distinct `verb` with `once:`, as in `once:deploy:test`. For `Action.Submit`, use `"data": {"button_id": "once:deploy:test"}`. Pots disables those buttons and marks the chosen one with the person's name. The wake gives the ID without `once:`. Even if the edit fails, later `once:` clicks on that message are logged but do not wake you, also after a restart.
+
+**Mark a regular question answered.** Anyone who sees the card can click, and a click is not an answer until you decide it counts. When it counts, change the card with `call` `PUT /v3/conversations/<conversation ID>/activities/<message ID>`: the same card with the answer in a `TextBlock` and no `actions`. Regular buttons stay until you change them, and a click days later still wakes you.
 
 ## Files
 
@@ -123,9 +125,9 @@ In a channel, a reply in a thread is `/v3/conversations/<channel ID>;messageid=<
 ## Limits
 
 - A message can have about 28 KB (as UTF-8 bytes). A longer text is refused, not cut: send it in parts, or as a page.
-- Teams keeps nothing of Pots' on a message, so if the computer stops between Teams taking a message you sent and Pots recording it, the message can go out twice.
+- Teams keeps nothing of Pots' on a message, so if the computer stops between Teams taking a message you sent and Pots recording it, Pots cannot know that it went out. It does not send it again; you decide.
 - Reactions: Teams tells you only about reactions on your own messages. You can react with 👍 ❤️ 😆 😮 😢 😠 👀 ✅ 🚀 📌; other emoji are refused.
 - You never get the messages of other bots, also with the permissions of step 5.
 - When an organisation does not let owners grant the permissions of step 5, you get only messages that @mention you in channels and group chats. If people say you missed messages there, that is the likely reason: tell the person to ask their admin.
-- After Pots was stopped, or the socket was down, Pots reads what it missed in channels and group chats from Microsoft Graph. DMs are not read again: that needs a permission for every chat of the organisation. Messages someone sent you in a DM while Pots was down are lost; Teams is not known to send events again.
+- After Pots was stopped or disconnected, it reads what it missed in channels and group chats from Microsoft Graph. DMs are not read again: that needs a permission for every chat of the organisation. Messages someone sent you in a DM in that time are lost; Teams is not known to send events again.
 - Teams takes about 7 messages a second, 60 in 30 seconds and 1800 an hour in one conversation. Pots waits and tries again when Teams says to slow down, for up to a minute.

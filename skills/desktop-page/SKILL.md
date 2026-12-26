@@ -1,6 +1,6 @@
 ---
 name: desktop-page
-description: "The desktop page, a one-time link with which a person sees and controls your screen from their phone or computer, does one step, and hands it back to you. Use when a step needs a person on your screen, such as a code that comes to their phone, an identity check, a CAPTCHA you cannot pass, or a choice only they can make. Also how to set up the VNC server it needs, on Linux, macOS and Windows, how to set up a screen of your own on a Linux computer whose desktop other bots already use, Windows' lock screen, and what to know when you drive a Linux or Windows desktop."
+description: "The desktop page, a one-time link with which a person sees and controls your screen from their phone or computer, does one step, and hands it back to you. Use when a step needs a person on your screen, such as a code that comes to their phone, an identity check, a CAPTCHA you cannot pass, or a choice only they can make. Also how to set up the VNC server it needs, on Linux, macOS and Windows, how to set up a screen of your own on a Linux computer whose desktop other bots already use, the lock screen on macOS and Windows, and what to know when you drive a Linux or Windows desktop."
 ---
 
 # The desktop page
@@ -13,9 +13,11 @@ description: "The desktop page, a one-time link with which a person sees and con
 - When the VNC server can change the desktop's size, the desktop takes the shape of their screen while they use it, at least 500 pixels wide, so a phone held upright makes it tall and narrow; it gets its own size back at the end. A maximized window follows the new size if it can be that narrow; other windows keep their size and may reach past the edge.
 - A window cannot be narrower than its minimum width. Chrome's is 500 pixels times its scale: 625 at 1.25, as with `--force-device-scale-factor=1.25` or an X desktop at 120 DPI (`Xft.dpi: 120`). `xprop -id <window ID> WM_NORMAL_HINTS` shows a window's minimum size. When a maximized window cannot be as narrow as the desktop, the window manager decides: openbox makes it as narrow as it can, so it reaches past the right edge, and it follows the next changes; XFCE's xfwm4 (4.18) leaves it at its old size, and does not change its size again until the window is maximized again. Either way, the person sees only a part of it.
 - So keep the browser on your screen at scale 1, and make a site bigger with the browser's zoom (Ctrl and +), which does not make the window wider. While the person holds your screen, you cannot change a window. After the link, if a window did not get its size back, maximize it again: `wmctrl -r :ACTIVE: -b remove,maximized_vert,maximized_horz`, then the same with `add`.
-- Whether it can change size depends on the VNC server: TigerVNC's Xvnc can; x0vncserver only when its X server can take the new size; most others cannot. Then their page shows the desktop as it is, fitted to their screen, and they zoom in with two fingers; `--area` starts them zoomed in on the part that matters.
+- Whether it can change size depends on the VNC server: TigerVNC's Xvnc can; x0vncserver only when its X server can take the new size; most others cannot. On a fixed desktop or one with several displays, mark the control they need with `--area`. Without it, a phone opens an overview to pick a spot.
 
 ## Make a link
+
+`pots page desktop --layout` gives the coordinates **without making a link**. It prints `desktop` (width and height in pixels) and, when known, `displays` (each display's x, y, width and height in that picture). Making a link gives the same fields. To use a screenshot of one display for `--area`, match its size to that display, then add the display's x and y to the control's x and y. For example, a field at `40,30,180,26` on a display at `1920,0` is `--area 1960,30,180,26`. If you cannot place it, leave out `--area`. A mark outside the desktop makes the command fail without making a link.
 
 ```sh
 pots page desktop --text "Sign in to LinkedIn with your password. If a check comes, solve it. Then press Done." --for slack:@U123 --input password
@@ -26,18 +28,21 @@ pots page desktop --text "Sign in to LinkedIn with your password. If a check com
 | `--text` | What they should do, and that they press Done when it is done. Line breaks show as you write them: put each of several steps on its own line (a newline in the argument), and a line that starts with a number or a bullet reads as a list. |
 | `--for <person address>` | The person the link is for. The wake then says which link was used, never who used it. |
 | `--input password\|code\|text` | What the step asks them to type. On a phone, their typing field becomes a password field that their password manager can fill, a one-time code field (phones offer a code that came by text message), or a text field. |
-| `--area x,y,width,height` | A part of your screen in its pixels now, such as the sign-in box from a screenshot. When the desktop cannot change size, their page starts zoomed in there. |
+| `--area x,y,width,height` | The button or field to show first, in pixels from the top left of the whole VNC desktop. Mark the control itself, not the window around it: the phone leaves room around it. On a desktop that takes the phone's shape the layout changes, so the mark does not apply. |
 | `--minutes <1-60>` | How long the link works after they press Start. Default 15. |
 
 Make the link for the person where they will open it, and send it there. When their request reached you through another bot or the terminal, but they work in Slack, that is their Slack address, and a DM to it.
 
-It prints JSON: `{"link": "D1", "url": "https://…/d/<token>/", "expires": "<time>", "via": …, "note": …}`. `expires` is when the link stops working if nobody presses Start: one hour after you made it. Pots checks first that it reaches the VNC server of bot.json; when it does not, the command fails with the reason, and no link is made. `note` comes with a Quick Tunnel.
+It prints JSON: `{"link": "D1", "url": "https://…/d/<token>/", "expires": "<time>", "desktop": …, "displays": …, "via": …, "note": …}`. `expires` is when the link stops working if nobody presses Start: one hour after you made it. Pots checks first that it reaches the VNC server of bot.json; when it does not, the command fails with the reason, and no link is made. `note` comes with a Quick Tunnel.
 
 ## What the person sees
 
 - Your text, when the link ends, what the link can do, and a Start button. Nothing of the desktop shows before Start, so a platform's link preview shows nothing; still turn previews off.
 - The first browser that presses Start keeps the link. It can open the link again, after a reload or when the phone was in another app, until the link ends; any other browser is told that the link is open on another device.
-- The picture fills their screen. A group of buttons floats on it: one with the time left, keyboard (on a phone), more, and Done. At the start your text shows in full next to them for a few seconds, then folds into the first button; a tap on it shows the text again. They can drag the group to any edge of the screen, and it stays there. On a phone: a tap clicks, a drag drags, a long press right-clicks, two fingers scroll, and a pinch zooms the picture, not the page under it. The keyboard button opens a field that sends each character as they type it; an input method's characters, such as Chinese, go when they are chosen. More gives Esc, Tab, Enter, arrows, select all, paste, a trackpad mode and the picture's size. On a computer, their keyboard types straight in, and ⌘ on a Mac becomes Ctrl.
+- Your instructions open briefly if they fit next to the controls without covering the mark. The time left opens them again. Choosing **1:1** keeps the centre of the current view.
+- On a phone, the picture fills the screen. Drag the floating controls to any edge. **Back to step** returns to the place you marked. **More → Screens** shows the displays when their layout is known, or one overview. Tapping the preview zooms in without clicking the computer. A display is a view, not a limit on what the link controls.
+- A tap clicks, a slide moves the picture. To drag on the computer, hold until the ring appears, then move. With two fingers, tap to right-click, slide to scroll or pinch to zoom. Choose **More → Trackpad** to move a pointer instead, or **More → Touch** to switch back. Tap a field, then **Keyboard**: the page keeps the spot in view and sends characters as they type, after an input method commits them. **More** has keys, paste and picture size.
+- On a computer the controls float on the picture; drag them to any edge. The keyboard types straight in. On a Mac, ⌘ becomes Ctrl when the remote computer is not a Mac.
 - Done asks whether the step is done or they could not do it, with an optional note for you. Then the page says they can close it.
 - With a Quick Tunnel, the page says that Cloudflare can see the screen and what they type.
 
@@ -73,7 +78,7 @@ The last two mean that the VNC server does not answer, or bot.json's `vnc` does 
 
 ## Set up the VNC server
 
-Pots connects only to a VNC server on this computer, at 127.0.0.1, and signs in with no password (None) or the VNC password (VncAuth). Find out first what runs: `ss -ltnp | grep -E ':59[0-9][0-9]'` on Linux, `lsof -iTCP -sTCP:LISTEN | grep -i vnc` on macOS, `netstat -ano | findstr :5900` on Windows. A VNC server that the person already uses from their network stays as it is unless they want it changed: ask first. A new one should listen on this computer only.
+Pots connects only to a VNC server on this computer, at 127.0.0.1, and signs in with no password (None), the VNC password (VncAuth), or a user name and password (Apple Remote Desktop, as macOS offers it). Find out first what runs: `ss -ltnp | grep -E ':59[0-9][0-9]'` on Linux, `lsof -iTCP -sTCP:LISTEN | grep -i vnc` on macOS, `netstat -ano | findstr :5900` on Windows. A VNC server that the person already uses from their network stays as it is unless they want it changed: ask first. A new one should listen on this computer only.
 
 Then add to bot.json, next to `screen`:
 
@@ -81,7 +86,7 @@ Then add to bot.json, next to `screen`:
 "vnc": {"port": 5900, "passwordFile": "vnc.env"}
 ```
 
-- `passwordFile` is a file name in the secrets folder, or a path (`~/` works). The file holds `VNC_PASSWORD=<password>`, as `pots page secret --file vnc.env --keys VNC_PASSWORD` writes it, or it is a password file as `vncpasswd` writes it. VNC uses the first 8 characters of a password.
+- `passwordFile` is a file name in the secrets folder, or a path (`~/` works). The file holds `VNC_PASSWORD=<password>`, as `pots page secret --file vnc.env --keys VNC_PASSWORD` writes it, or it is a password file as `vncpasswd` writes it. With `VNC_USER=<user name>` beside it, Pots signs in as that user where the server offers it, with the whole password; VncAuth uses its first 8 characters.
 - Leave `passwordFile` out only for a server that asks for no password, which must then listen on this computer only.
 - bot.json changes apply within seconds. Then `pots page desktop` checks the server when it makes a link.
 
@@ -90,7 +95,7 @@ Then add to bot.json, next to `screen`:
 | Linux with an X11 desktop | TigerVNC's `x0vncserver` shares the running desktop: `x0vncserver -display :0 -localhost -rfbport 5900 -SecurityTypes VncAuth -PasswordFile ~/.vnc/passwd`, with the password from `vncpasswd ~/.vnc/passwd`. `x11vnc -display :0 -localhost -rfbauth ~/.vnc/passwd -forever -shared` works too. Run it as a user service, so it starts again after a restart. |
 | Linux with a Wayland desktop | `wayvnc` for wlroots desktops (Sway, Hyprland), GNOME Remote Desktop's VNC backend, or TigerVNC's `w0vncserver` (1.16 and newer). |
 | Linux with no desktop | A virtual desktop: TigerVNC's `Xvnc :1 -geometry 1280x800 -localhost -rfbport 5901 -SecurityTypes VncAuth -PasswordFile ~/.vnc/passwd`, a window manager and the browser on `DISPLAY=:1`; then `"screen": {"DISPLAY": ":1"}` and `"vnc": {"port": 5901, …}` in bot.json. Xvnc can change its size for the person's screen. The packages need sudo (on Ubuntu, `tigervnc-standalone-server`). |
-| macOS | Screen Sharing, turned on by the person: System Settings, General, Sharing, Screen Sharing, the info button, "VNC viewers may control screen with password", and a password. It listens on port 5900. Take the password with `pots page secret --file vnc.env --keys VNC_PASSWORD`. |
+| macOS | Screen Sharing, turned on by the person: System Settings, General, Sharing, Screen Sharing. It listens on port 5900. Pots signs in as the person's Mac account, as Apple's own Screen Sharing app does, and the link shows their desktop, or the real lock screen when the Mac is locked. When it was locked as the link began, macOS locks it again as the link ends, so an unlock from a link lasts only while the link is open. For that the secrets file holds the account's name and login password, which also sign in to the Mac, unlock its keychain, and give sudo if the account is an administrator. Tell the person so, and let them decide. If they agree, take both with `pots page secret --file vnc.env --keys VNC_USER,VNC_PASSWORD`. If they don't, take a VNC password (the info button beside Screen Sharing, "VNC viewers may control screen with password") with `--keys VNC_PASSWORD`: macOS then connects the link to a login window of its own, not to their desktop. `sudo defaults write /Library/Preferences/com.apple.RemoteManagement VNCAlwaysStartOnConsole -bool true`, which Apple does not document, makes it their desktop, but then the 8-character VNC password alone opens that desktop to anyone who reaches Screen Sharing on the network. |
 | Windows | Pots' own: leave `vnc` out of bot.json. The first time it is needed (a desktop link, or unlocking the screen), Pots downloads UltraVNC 1.8.3.2 from uvnc.eu and checks it against its SHA-256. When `pots admin` works, it is a Windows service that Pots starts only while it is used, and it shows Windows' sign-in screen and prompts too. Without administrator rights it runs as this user and shows only the desktop, and Windows may ask on the screen whether to let it through the firewall. Either way it listens on this computer only, with a password only Pots knows. Another VNC server works too, set in `vnc`: TightVNC refuses connections from the same computer until "Allow loopback connections" is on in its Access Control settings; "Allow only loopback connections" keeps it off the network. |
 
 What the desktop page cannot do: sound, file transfer, and copying from the desktop to a phone. Whether a phone's Chinese, Japanese or Korean characters arrive depends on the VNC server: TigerVNC's do.
@@ -148,6 +153,12 @@ WantedBy=<id>-xvnc.service
 ```
 
 Check it: a screenshot of `:2` shows the browser, `pots page desktop` makes a link, and after `systemctl --user restart <id>-xvnc` it all comes back.
+
+## The Mac lock screen
+
+- Giving Pots a Mac login for desktop links does not turn on automatic unlock. If the person wants you to work while the Mac is locked, explain that Pots will type their login password if needed and anyone at the Mac can then see and use it. Unlocking by hand at the same time could send the keys to an app.
+- With their OK, add `"unlock": true` to `vnc` in your bot.json. Remove `unlock` to turn it off. This uses Screen Sharing and the same secret file as above: `VNC_USER` must be the short name of the Mac account that runs Pots. You never need to read the password.
+- For a `screen` command, Pots unlocks that account's screen if locked. It keeps the connection until no agent or person on a desktop page holds the screen, then disconnects so macOS locks it again. After a restart someone has to sign in first. If Screen Sharing refuses the login, Pots waits for the secret file to change before trying it again.
 
 ## Windows' lock screen
 

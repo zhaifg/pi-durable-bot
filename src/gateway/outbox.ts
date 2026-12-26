@@ -1,49 +1,30 @@
-import { Context, Effect, Layer, type Tracer } from "effect";
-import type { Address, ChannelAdapter } from "../core/channel.ts";
+import { Clock, Context, Effect, Layer, type Tracer } from "effect";
+import { type Address, type AutomaticLine, beforePost, type ChannelAdapter, NotSent, Unclear } from "../core/channel.ts";
+import { notConnected } from "../core/not-connected.ts";
 import { Channels, platform } from "./channels.ts";
 import { GatewayConfig } from "./config.ts";
-import { BadSend, type ChannelError, type LogError, type NoChannelForAddress } from "./errors.ts";
+import { BadSend, ChannelError, type LogError, type NoChannelForAddress } from "./errors.ts";
 import { Inbox } from "./inbox.ts";
-import { MessageLog } from "./log.ts";
+import { MessageLog, type OutageNotice } from "./log.ts";
 
 export interface SendResult {
   readonly message: Address;
-  /** The place the message is in. */
   readonly place?: Address;
-  /** True when a crash left the send unclear and the message was found on the platform instead of sent again. */
   readonly recovered?: boolean;
-  /** True when this send ID was already sent before. */
   readonly repeated?: boolean;
 }
 
 export interface OutboxHooks {
-  /** Test hook: runs after the platform accepted a send and before the outbox records it. */
   afterPlatformSend?: (sendId: string) => void;
 }
 
+type OwnLine = Partial<AutomaticLine>;
+
 export type SendError = BadSend | LogError | ChannelError | NoChannelForAddress;
 
-/**
- * Sends once per send ID, across crashes:
- * - the outbox says sent → return that message;
- * - the outbox says sending (a crash in the middle) → look on the platform for a message with this send ID, and only
- *   send when there is none ("check, then send");
- * - otherwise record "sending", send, record "sent".
- * A sent message goes into the inbox as an event, so the log gets it the same way as every other message.
- *
- * Sends to one place go out in the order they came, each once the one before it has ended (posted, or failed): a
- * platform orders messages by when their posts reach it, so posts made at the same time can land out of order. Sends
- * to other places do not wait. The line is in memory: after a crash, pi-durable runs the unfinished send calls again,
- * in the order of their calls, and they line up again.
- */
 export class Outbox extends Context.Service<
   Outbox,
   {
-    /**
-     * The send's span is a child of `parent` (the agent's tool call) and links to `wakes`, the spans of the wakes the
-     * agent works on, looked up when the send's turn comes. Without a parent, as from the command line, it is a child of
-     * the first wake. The send takes its place in its place's line when the effect starts.
-     */
     send(
       sendId: string,
       to: Address,
@@ -51,6 +32,7 @@ export class Outbox extends Context.Service<
       wakes?: Effect.Effect<readonly Tracer.AnySpan[]>,
       parent?: Tracer.AnySpan,
     ): Effect.Effect<SendResult, SendError>;
+    postLine(notice: OutageNotice, wakes: Effect.Effect<readonly Tracer.AnySpan[]>): Effect.Effect<void, SendError>;
     readonly hooks: OutboxHooks;
   }
 >()("pots/gateway/Outbox") {
@@ -62,7 +44,6 @@ export class Outbox extends Context.Service<
       const inbox = yield* Inbox;
       const { print } = yield* GatewayConfig;
       const hooks: OutboxHooks = {};
-      // Per place, the end of the last send in its line: it settles once that send and every send before it ended.
       const lines = new Map<Address, Promise<void>>();
       const inLine = <A, E, R>(key: Address, effect: Effect.Effect<A, E, R>) =>
         Effect.acquireUseRelease(
@@ -70,7 +51,6 @@ export class Outbox extends Context.Service<
             const before = lines.get(key);
             let release!: () => void;
             const mine = new Promise<void>((resolve) => (release = resolve));
-            // A send stopped while it waits must not let the next one pass the send before it.
             const end = before ? before.then(() => mine) : mine;
             lines.set(key, end);
             void end.then(() => {
@@ -84,21 +64,30 @@ export class Outbox extends Context.Service<
 
       const lineOf = (to: Address) => placeOf(channels.list(), to).place ?? to;
 
-      /** A send, or the destination of the send ID's first call when that is in another line: the send goes there. */
-      const send = (sendId: string, to: Address, text: string) =>
+      const send = (sendId: string, to: Address, text: string, own?: OwnLine) =>
         Effect.gen(function* () {
           if (!text.trim()) return yield* Effect.fail(new BadSend({ message: "text is empty" }));
           if (!sendId.trim()) return yield* Effect.fail(new BadSend({ message: "send ID is empty" }));
-          const record = yield* log.outbox(sendId);
-          if (record?.state === "sent") {
-            yield* Effect.annotateCurrentSpan({ result: "repeated", message: record.message! });
-            return { message: record.message!, ...placeOf(channels.list(), record.message!), repeated: true };
+          const last = yield* log.outbox(sendId);
+          if (last?.state === "sent") {
+            yield* Effect.annotateCurrentSpan({ result: "repeated", message: last.message! });
+            return { message: last.message!, ...placeOf(channels.list(), last.message!), repeated: true };
           }
-          // A send ID is bound to its first call: a call again with it sends that text, to that destination, in its line.
+          const record = last?.state === "unsent" ? undefined : last;
           if (record && lineOf(record.to_address) !== lineOf(to)) return { elsewhere: record.to_address };
-          const adapter = yield* channels.adapterFor(record?.to_address ?? to);
-          if (record) {
-            const found = yield* platform(adapter.id, () => adapter.findSent(record.to_address, sendId, record.created_at)).pipe(
+          const address = record?.to_address ?? to;
+          const adapter = yield* channels.adapterFor(address);
+          const answering = (record ?? own)?.answering;
+          const line: AutomaticLine | undefined = answering ? { answering } : undefined;
+          const unclear = (cause: unknown) => ChannelError.from(adapter.id, Unclear.from(cause));
+          let mayHaveGone = false;
+          if (record && adapter.findSent && adapter.canFindSent?.(address) !== false) {
+            const ofOtherSends = yield* log.messagesOfOtherSends(sendId);
+            const found = yield* platform(adapter.id, () => adapter.findSent!(address, sendId, record.created_at, record.text, ofOtherSends)).pipe(
+              Effect.catch((error) => {
+                mayHaveGone = true;
+                return own && error.cause instanceof Unclear ? Effect.succeed(undefined) : Effect.fail(unclear(error.cause));
+              }),
               Effect.withSpan("channel.findSent", { attributes: { channel: adapter.id } }),
             );
             if (found) {
@@ -108,12 +97,24 @@ export class Outbox extends Context.Service<
               yield* Effect.annotateCurrentSpan({ result: "recovered", message: found.message });
               return { message: found.message, place: found.place, recovered: true };
             }
+          } else if (record) {
+            const age = (yield* Clock.currentTimeMillis) - record.created_at;
+            const repeatDropped = age >= 0 && age < (adapter.repeatsDroppedFor ?? 0);
+            if (!own && !repeatDropped) return yield* Effect.fail(unclear(`the outcome of the send with ID ${JSON.stringify(sendId)} is not known`));
+            mayHaveGone = true;
           } else {
-            const refused = adapter.checkText?.(to, text);
+            const refused = yield* platform(adapter.id, async () => adapter.checkText?.(to, text, line));
             if (refused) return yield* Effect.fail(new BadSend({ message: refused }));
-            yield* log.outboxStart(sendId, to, text);
+            yield* log.outboxStart(sendId, to, text, line);
           }
-          const sent = yield* platform(adapter.id, () => adapter.send(record?.to_address ?? to, record?.text ?? text, sendId)).pipe(
+          const sent = yield* platform(adapter.id, async () => {
+            await beforePost(async () => adapter.placeOf(address));
+            if (!channels.started(adapter.id)) throw new NotSent(`channel ${adapter.id} is stopped, not connected`);
+            return adapter.send(address, record?.text ?? text, sendId, line);
+          }).pipe(
+            Effect.catch((error) =>
+              neverLeft(error.cause) && !mayHaveGone ? Effect.andThen(log.outboxUnsent(sendId), Effect.fail(error)) : Effect.fail(unclear(error.cause)),
+            ),
             Effect.withSpan("channel.send", { attributes: { channel: adapter.id } }),
           );
           hooks.afterPlatformSend?.(sendId);
@@ -123,29 +124,41 @@ export class Outbox extends Context.Service<
           return { message: sent.message, place: sent.place };
         });
 
+      const post = (sendId: string, to: Address, text: string, wakes: Effect.Effect<readonly Tracer.AnySpan[]>, parent?: Tracer.AnySpan, own?: OwnLine) =>
+        Effect.flatMap(wakes, (spans) => {
+          const [first, ...rest] = parent ? [parent, ...spans] : spans;
+          return send(sendId, to, text, own).pipe(
+            Effect.withSpan("send", {
+              attributes: { send: sendId, to },
+              ...(first ? { parent: first } : {}),
+              links: rest.map((span) => ({ span, attributes: {} })),
+            }),
+          );
+        });
+
       return Outbox.of({
         hooks,
         send: (sendId, to, text, wakes = Effect.succeed([]), parent) => {
           const attempt = (where: Address): Effect.Effect<SendResult, SendError> =>
-            inLine(
-              lineOf(where),
-              Effect.flatMap(wakes, (spans) => {
-                const [first, ...rest] = parent ? [parent, ...spans] : spans;
-                return send(sendId, where, text).pipe(
-                  Effect.withSpan("send", {
-                    attributes: { send: sendId, to: where },
-                    ...(first ? { parent: first } : {}),
-                    links: rest.map((span) => ({ span, attributes: {} })),
-                  }),
-                );
-              }),
-            ).pipe(Effect.flatMap((result) => (result.elsewhere === undefined ? Effect.succeed(result) : attempt(result.elsewhere))));
+            inLine(lineOf(where), post(sendId, where, text, wakes, parent)).pipe(
+              Effect.flatMap((result) => (result.elsewhere === undefined ? Effect.succeed(result) : attempt(result.elsewhere))),
+            );
           return attempt(to);
         },
+        postLine: (notice, wakes) =>
+          inLine(
+            lineOf(notice.place),
+            Effect.gen(function* () {
+              const id = yield* log.lineId(notice, lineOf);
+              if (id) yield* post(id, notice.place, notice.text, wakes, undefined, notice);
+            }),
+          ),
       });
     }),
   );
 }
+
+const neverLeft = (error: unknown) => error instanceof NotSent || (!(error instanceof Unclear) && notConnected(error));
 
 function placeOf(adapters: readonly ChannelAdapter[], message: Address): { place?: Address } {
   const adapter = adapters.find((candidate) => candidate.owns(message));
