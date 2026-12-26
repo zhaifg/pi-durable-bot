@@ -20,9 +20,15 @@ jobs:
     steps:
       - name: Sync main from Crokily/pi-durable-bot on GitHub
         env:
-          GH_TOKEN: ${{ github.token }}
+          # Optional fine-grained token for this fork only, with Contents and Workflows write access.
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
         run: |
           set -euo pipefail
           test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .parent.full_name)" = Crokily/pi-durable-bot
-          gh api --method POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=main
-          gh api "repos/$GITHUB_REPOSITORY/compare/main...Crokily:main" --jq '"Remaining upstream commits: \(.ahead_by)"'
+          if ! gh api --method POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=main; then
+            echo '::error::Check the API error above. For denied workflow updates use Sync fork on GitHub or configure UPSTREAM_SYNC_TOKEN with Contents and Workflows write access for this fork.'
+            exit 1
+          fi
+          remaining=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...Crokily:main" --jq .ahead_by)
+          echo "Remaining upstream commits: $remaining"
+          test "$remaining" = 0
