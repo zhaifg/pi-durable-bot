@@ -196,7 +196,7 @@ Grok Bot、OpenAI dots、Claude Duet、Claude Tag 和 Meta Muse 都是闭源产�
 
 一个 bot 可以同时在几个聊天软件里，共用一份记忆。告诉它加入哪个软件，它会自己去那里装好，只在它做不了的事情上找你。
 
-**团队用，最适合 Slack、Discord，以及飞书和 Lark。** 在这些软件里，bot 能读到群里的每条消息，团队里谁都能跟它说话，bot 之间也能互相听到，所以几个 bot 可以在一个群里一起干活。Telegram 也能用在群里，但它的 bot 之间要打开 Telegram 的 Bot-to-Bot Communication Mode 才能互相听到。个人微信是一个人对一个 bot。WhatsApp 是一个商家号码，每个人各自跟它聊。iMessage 要经过一家叫 Photon 的公司，你指定的人各自跟它私聊。
+**团队用，最适合 Slack、Discord，以及飞书和 Lark。** 在这些软件里，bot 能读到群里的每条消息，团队里谁都能跟它说话，bot 之间也能互相听到，所以几个 bot 可以在一个群里一起干活。Telegram 也能用在群里，但它的 bot 之间要打开 Telegram 的 Bot-to-Bot Communication Mode 才能互相听到。个人微信是一个人对一个 bot。WhatsApp 是一个商家号码，每个人各自跟它聊。iMessage 要经过一家叫 Photon 的公司，你指定的人各自跟它私聊；如果 bot 就在一台 Mac 上，也可以直接用那台 Mac 的“信息”，还能进群。
 
 **邮件。** bot 有自己的邮箱地址，就像新来的同事：可以用 AgentMail 免费的，也可以用你自己域名的。把邮件转给它去办，或者跟别人约时间时抄送它，它会回复所有人。只有你允许的人发来的信，才会叫醒它。
 
@@ -281,15 +281,13 @@ bot 通过 pi 自带的 MCP 支持使用 [MCP](https://modelcontextprotocol.io) 
 
 详见 [docs/computer.md](docs/computer.md#mcp-servers)（英文）：`pots mcp` 命令和登录。
 
-<a id="community-projects"></a>
+<a id="plugins"></a>
 
-## 大家用 Pots 做的东西
+## 插件
 
-这些是别人做的，不属于 Pots。它们能读到 bot 的聊天、用到你的 SSH 密钥，请只运行你信得过的。
+[pots.sh/plugins](https://pots.sh/plugins) 上有大家给 Pots 做的 app、技能和工具，代码都在作者自己的仓库里。在那里复制一个插件的那段话，发给你的 bot。它会先看代码，觉得有风险就先问你，然后装好。插件放上去之前我们没有检查，请只装你信得过的。
 
-- [Herbotz](https://github.com/hertz-hwang/herbotz)，作者 hertz-hwang：原生 Mac app，管理这台 Mac 和 SSH 服务器上的 bot。可以跟 bot 聊天，看它们在其他聊天软件里的对话，改它们的设置和记忆。
-
-你也给 Pots 做了东西？来[我们的 Discord](https://discord.gg/xuEDHaRts3) 给大家看看。
+你也给 Pots 做了东西？[把它放上去](docs/plugins.md)。
 
 <a id="how-it-decides-to-act"></a>
 
@@ -432,3 +430,7 @@ MIT。[`docs/media`](docs/media) 里的演示视频、音乐、天空图片和 l
 在 Windows 上，bot 第一次需要时，Pots 会从 uvnc.eu 下载 [UltraVNC](https://uvnc.com) 1.8.3.2（GPL-3.0）；Pots 本身不带它。
 
 远程桌面页打包了 [noVNC](https://github.com/novnc/noVNC) 1.7.0，在 [`kit/desktop/novnc.js`](kit/desktop/novnc.js) 里，用 MPL 2.0 许可证，里面还有 MIT 许可的 pako；它们的许可证全文在 [`kit/desktop/novnc/`](kit/desktop/novnc)。`node scripts/vendor-novnc.ts` 会从 noVNC 的发布版生成这个文件。
+
+---
+
+想把你的 logo 放在这里？发邮件到 <colin@pots.sh>。

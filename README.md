@@ -192,7 +192,7 @@ More in [docs/when-the-model-cannot-answer.md](docs/when-the-model-cannot-answer
 
 One bot can be in several chat apps at once, with one memory. Tell it which app to join; it sets itself up there and asks you only for what it cannot do.
 
-**Best for a team: Slack, Discord, and Feishu and Lark.** There the bot reads every message of a group, anyone on the team can talk to it, and bots hear each other, so several can work together in one group. Telegram works for groups, but its bots hear each other only once Telegram's Bot-to-Bot Communication Mode is on. Personal WeChat is for one person and one bot. WhatsApp is a business number that each person talks with apart. On iMessage, through a company called Photon, each person you name has a DM with it.
+**Best for a team: Slack, Discord, and Feishu and Lark.** There the bot reads every message of a group, anyone on the team can talk to it, and bots hear each other, so several can work together in one group. Telegram works for groups, but its bots hear each other only once Telegram's Bot-to-Bot Communication Mode is on. Personal WeChat is for one person and one bot. WhatsApp is a business number that each person talks with apart. On iMessage, through a company called Photon, each person you name has a DM with it; a bot that runs on a Mac can use Messages there instead, also in groups.
 
 **Email.** The bot gets an email address of its own, like a new coworker: a free one from AgentMail, or one on your own domain. Forward it an email to work on, or copy it when you set a meeting time with someone, and it answers everyone. It wakes only for the people you allow.
 
@@ -271,13 +271,11 @@ The bot uses [MCP](https://modelcontextprotocol.io) servers through pi's own MCP
 
 More in [docs/computer.md](docs/computer.md#mcp-servers): the `pots mcp` commands and sign-ins.
 
-## Community projects
+## Plugins
 
-Made by other people, not part of Pots. They can read your bots' chats and use your SSH keys, so run only what you trust.
+[pots.sh/plugins](https://pots.sh/plugins) lists what people made for Pots: apps, skills and tools, each in its author's own repository. Copy a plugin's message there and send it to your bot. It reads the code, asks you first if something looks risky, and sets it up. We list plugins before we check them, so install only what you trust.
 
-- [Herbotz](https://github.com/hertz-hwang/herbotz) by hertz-hwang: a native Mac app for the bots on your Mac and your SSH servers. Talk to them, read their chats in other apps, and edit their settings and memory.
-
-Made something for Pots? Show it in [our Discord](https://discord.gg/xuEDHaRts3).
+Made something for Pots? [Put it there](docs/plugins.md).
 
 ## How it decides to act
 
@@ -416,3 +414,7 @@ MIT. The demo video, music, sky images and logo in [`docs/media`](docs/media) we
 On Windows, Pots downloads [UltraVNC](https://uvnc.com) 1.8.3.2 (GPL-3.0) from uvnc.eu the first time a bot needs it; Pots does not ship it.
 
 The desktop page bundles [noVNC](https://github.com/novnc/noVNC) 1.7.0 in [`kit/desktop/novnc.js`](kit/desktop/novnc.js), under the MPL 2.0, with the MIT-licensed pako in it; their license texts are in [`kit/desktop/novnc/`](kit/desktop/novnc). `node scripts/vendor-novnc.ts` builds that file from noVNC's release.
+
+---
+
+Want your logo here? Email <colin@pots.sh>.

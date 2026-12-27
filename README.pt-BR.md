@@ -196,7 +196,7 @@ Mais em [docs/when-the-model-cannot-answer.md](docs/when-the-model-cannot-answer
 
 Um bot pode estar em vários apps de conversa ao mesmo tempo, com a mesma memória. Diga a qual app ele deve se conectar. Ele se configura e só pede ajuda no que não consegue fazer sozinho.
 
-**Melhores opções para equipes: Slack, Discord, Feishu e Lark.** Neles, o bot lê todas as mensagens do grupo, qualquer pessoa da equipe pode falar com ele e os bots leem as mensagens uns dos outros. Assim, vários bots podem trabalhar juntos no mesmo grupo. O Telegram funciona em grupos, mas os bots só leem as mensagens uns dos outros quando o modo Bot-to-Bot Communication está ativado. O WeChat pessoal é para uma pessoa e um bot. No WhatsApp, cada pessoa conversa separadamente com um número comercial. No iMessage, por meio de uma empresa chamada Photon, cada pessoa que você indicar conversa com ele em particular.
+**Melhores opções para equipes: Slack, Discord, Feishu e Lark.** Neles, o bot lê todas as mensagens do grupo, qualquer pessoa da equipe pode falar com ele e os bots leem as mensagens uns dos outros. Assim, vários bots podem trabalhar juntos no mesmo grupo. O Telegram funciona em grupos, mas os bots só leem as mensagens uns dos outros quando o modo Bot-to-Bot Communication está ativado. O WeChat pessoal é para uma pessoa e um bot. No WhatsApp, cada pessoa conversa separadamente com um número comercial. No iMessage, por meio de uma empresa chamada Photon, cada pessoa que você indicar conversa com ele em particular; um bot que roda em um Mac pode usar o app Mensagens de lá, também em grupos.
 
 **E-mail.** O bot ganha um endereço de e-mail próprio, como um colega novo: um grátis do AgentMail ou um no seu domínio. Encaminhe um e-mail para ele resolver, ou copie o bot quando marcar um horário com alguém, e ele responde a todos. Ele só acorda com e-mails das pessoas que você permitir.
 
@@ -279,15 +279,13 @@ O bot usa servidores [MCP](https://modelcontextprotocol.io) por meio do suporte 
 
 Mais em [docs/computer.md](docs/computer.md#mcp-servers): os comandos `pots mcp` e como fazer login.
 
-<a id="community-projects"></a>
+<a id="plugins"></a>
 
-## Projetos da comunidade
+## Plugins
 
-Feitos por outras pessoas; não fazem parte do Pots. Eles podem ler as conversas dos seus bots e usar suas chaves SSH, então rode só aquilo em que você confia.
+O [pots.sh/plugins](https://pots.sh/plugins) lista o que as pessoas fizeram para o Pots: apps, skills e ferramentas, cada um no repositório do próprio autor. Copie lá a mensagem de um plugin e mande para o seu bot. Ele lê o código, pergunta antes se algo parecer arriscado e instala. Listamos os plugins antes de verificá-los, então instale só aquilo em que você confia.
 
-- [Herbotz](https://github.com/hertz-hwang/herbotz), de hertz-hwang: um app nativo de Mac para os bots do seu Mac e dos seus servidores SSH. Converse com eles, leia as conversas deles em outros apps e edite as configurações e a memória.
-
-Fez algo para o Pots? Mostre no [nosso Discord](https://discord.gg/xuEDHaRts3).
+Fez algo para o Pots? [Coloque lá](docs/plugins.md).
 
 <a id="how-it-decides-to-act"></a>
 
@@ -430,3 +428,7 @@ MIT. O vídeo de demonstração, a trilha, as imagens do céu e o logo em [`docs
 No Windows, o Pots baixa o [UltraVNC](https://uvnc.com) 1.8.3.2 (GPL-3.0) de uvnc.eu na primeira vez em que um bot precisa dele. O Pots não o inclui no pacote.
 
 A página que mostra a tela do computador inclui o [noVNC](https://github.com/novnc/noVNC) 1.7.0 em [`kit/desktop/novnc.js`](kit/desktop/novnc.js), sob a licença MPL 2.0, junto com o pako, sob a licença MIT. Os textos das licenças estão em [`kit/desktop/novnc/`](kit/desktop/novnc). O comando `node scripts/vendor-novnc.ts` gera esse arquivo a partir da versão publicada do noVNC.
+
+---
+
+Quer ver seu logo aqui? Escreva para <colin@pots.sh>.
